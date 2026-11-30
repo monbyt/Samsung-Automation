@@ -9,6 +9,7 @@ Clones (traffic_sales_raw, traffic_mx, …) reuse this file; only TRAFFIC_VIEW /
 start_url is rewritten per job.
 """
 import re
+from datetime import datetime, timedelta
 
 from playwright.sync_api import Playwright, sync_playwright
 
@@ -105,8 +106,36 @@ def _login_if_needed(page) -> None:
     page.wait_for_url(re.compile(r"d2cbi\.sec\.samsung\.net"), timeout=120_000)
 
 
+def _viz(page):
+    return page.locator('iframe[title="Data Visualization"]').content_frame
+
+
+def _set_date_range_yesterday_to_today(page) -> None:
+    """Global BI date pickers: From = yesterday, To = today (local date)."""
+    viz = _viz(page)
+    today = datetime.now()
+    yesterday = today - timedelta(days=1)
+    # Calendar cells match like "11/30/" (month/day + trailing slash).
+    to_label = f"{today.month}/{today.day}/"
+    from_label = f"{yesterday.month}/{yesterday.day}/"
+    print(f"[RPA] Setting date range From {from_label} → To {to_label}", flush=True)
+
+    viz.get_by_role("textbox", name="To").wait_for(state="visible", timeout=120_000)
+    viz.get_by_role("textbox", name="To").click()
+    viz.get_by_text(to_label).click()
+
+    viz.get_by_role("textbox", name="From").click()
+    # Same-day recording used .nth(1); different days usually match once.
+    from_hits = viz.get_by_text(from_label)
+    if from_hits.count() > 1:
+        from_hits.nth(1).click()
+    else:
+        from_hits.click()
+    page.wait_for_timeout(800)
+
+
 def _download_crosstab_csv(page) -> None:
-    viz = page.locator('iframe[title="Data Visualization"]').content_frame
+    viz = _viz(page)
     viz.get_by_role("button", name="Download").wait_for(state="visible", timeout=120_000)
     viz.get_by_role("button", name="Download").click()
     viz.get_by_text("Crosstab").click()
@@ -129,6 +158,7 @@ def run(playwright: Playwright) -> None:
     _goto(page, TRAFFIC_VIEW)
     _login_if_needed(page)
     _goto(page, TRAFFIC_VIEW)
+    _set_date_range_yesterday_to_today(page)
     _download_crosstab_csv(page)
 
     context.close()

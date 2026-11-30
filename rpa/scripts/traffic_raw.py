@@ -156,6 +156,41 @@ def _date_box(viz, field_name: str):
     )
 
 
+def _log_textbox_names(viz) -> None:
+    """Debug aid — MX/VD/DA filter chrome differs from ALLDIV."""
+    try:
+        names = viz.locator('input[type="text"], [role="textbox"]').evaluate_all(
+            """els => els.map(el => ({
+                name: el.getAttribute('aria-label')
+                    || el.getAttribute('name')
+                    || el.getAttribute('title')
+                    || el.getAttribute('placeholder')
+                    || '',
+                value: (el.value || '').slice(0, 40),
+                visible: !!(el.offsetParent || el.getClientRects().length)
+            }))"""
+        )
+        print(f"[RPA] Viz textboxes: {names!r}", flush=True)
+    except Exception as exc:
+        print(f"[RPA] Could not list textboxes: {exc}", flush=True)
+
+
+def _click_apply_if_present(viz, page) -> None:
+    """Some sheets keep the new range until Apply/OK is pressed."""
+    for name in ("Apply", "OK", "Done"):
+        btn = viz.get_by_role("button", name=re.compile(rf"^{name}$", re.I))
+        try:
+            target = _first_visible(btn)
+            if target is None:
+                continue
+            target.click(timeout=5_000)
+            print(f"[RPA] Clicked filter button {name!r}", flush=True)
+            page.wait_for_timeout(500)
+            return
+        except Exception:
+            continue
+
+
 def _set_one_date(viz, page, field_name: str, when: datetime) -> None:
     """Double-click From/To to edit, type M/D/YYYY with the keyboard, Enter."""
     value = _fmt_tableau_date(when)
@@ -167,17 +202,47 @@ def _set_one_date(viz, page, field_name: str, when: datetime) -> None:
         pass
     # Tableau needs a double-click before the field becomes editable.
     # .fill() is flaky on these widgets — Ctrl+A + keyboard type is reliable.
+    box.click(timeout=30_000)
+    page.wait_for_timeout(200)
     box.dblclick(timeout=30_000)
     page.wait_for_timeout(350)
     page.keyboard.press("Control+A")
     page.wait_for_timeout(100)
-    page.keyboard.type(value, delay=35)
+    page.keyboard.press("Backspace")
+    page.keyboard.type(value, delay=40)
     page.keyboard.press("Enter")
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(300)
+    page.keyboard.press("Tab")
+    page.wait_for_timeout(400)
+
     try:
         current = (box.input_value() or "").strip()
     except Exception:
         current = ""
+    expect = f"{when.month}/{when.day}/"
+    if expect not in current.replace(" ", ""):
+        # Last resort: set the DOM value and fire input/change (MX/VD/DA).
+        print(
+            f"[RPA] {field_name} still {current!r} after type — forcing DOM value",
+            flush=True,
+        )
+        try:
+            box.evaluate(
+                """(el, v) => {
+                    el.focus();
+                    el.value = v;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+                    el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+                }""",
+                value,
+            )
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(400)
+            current = (box.input_value() or "").strip()
+        except Exception as exc:
+            print(f"[RPA] DOM force failed for {field_name}: {exc}", flush=True)
     print(f"[RPA] {field_name} → typed {value!r} (field now {current!r})", flush=True)
 
 
@@ -190,6 +255,7 @@ def _set_date_range_yesterday_to_today(page) -> None:
     print("[RPA] Waiting for viz filters to render…", flush=True)
     page.wait_for_timeout(5_000)
     viz = _viz(page)
+    _log_textbox_names(viz)
     # Poll until To appears (up to ~60s) so we don't race the sheet.
     deadline = datetime.now().timestamp() + 60
     last_err = None
@@ -202,6 +268,7 @@ def _set_date_range_yesterday_to_today(page) -> None:
             page.wait_for_timeout(1_500)
             viz = _viz(page)
     else:
+        _log_textbox_names(viz)
         raise RuntimeError(f"Date filters never appeared: {last_err}")
 
     today = datetime.now()
@@ -214,6 +281,7 @@ def _set_date_range_yesterday_to_today(page) -> None:
     # Same order as your codegen: To first, then From.
     _set_one_date(viz, page, "To", today)
     _set_one_date(viz, page, "From", yesterday)
+    _click_apply_if_present(viz, page)
     # Give Tableau time to re-query after the date filter changes.
     print("[RPA] Waiting for viz to refresh after date change…", flush=True)
     page.wait_for_timeout(8_000)

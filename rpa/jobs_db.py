@@ -225,17 +225,20 @@ def seed_from_config():
         (
             "traffic_mx",
             "BI Traffic Raw MX",
-            "https://d2cbi.sec.samsung.net/#/views/04_MX/04-7_TrafficRaw",
+            "https://d2cbi.sec.samsung.net/#/views/04_MX/04-7_TrafficRaw"
+            "?:embed=n&:iid=1&:origin=card_share_link",
         ),
         (
             "traffic_vd",
             "BI Traffic Raw VD",
-            "https://d2cbi.sec.samsung.net/#/views/05_VD/05-7_TrafficRaw?:iid=1",
+            "https://d2cbi.sec.samsung.net/#/views/05_VD/05-7_TrafficRaw"
+            "?:embed=n&:iid=1&:origin=card_share_link",
         ),
         (
             "traffic_da",
             "BI Traffic Raw DA",
-            "https://d2cbi.sec.samsung.net/#/views/06_DA/06-7_TrafficRaw?:iid=2",
+            "https://d2cbi.sec.samsung.net/#/views/06_DA/06-7_TrafficRaw"
+            "?:embed=n&:iid=2&:origin=card_share_link",
         ),
     )
     for rid, name, url in _bi_view_jobs:

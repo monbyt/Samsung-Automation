@@ -110,28 +110,43 @@ def _viz(page):
     return page.locator('iframe[title="Data Visualization"]').content_frame
 
 
+def _fmt_tableau_date(d: datetime) -> str:
+    """Tableau Global BI date inputs use M/D/YYYY (no leading zeros)."""
+    return f"{d.month}/{d.day}/{d.year}"
+
+
+def _set_one_date(viz, page, field_name: str, when: datetime) -> None:
+    """Double-click From/To to edit, type M/D/YYYY, press Enter."""
+    value = _fmt_tableau_date(when)
+    box = viz.get_by_role("textbox", name=field_name)
+    box.wait_for(state="visible", timeout=120_000)
+    # Tableau needs a double-click before the field becomes editable.
+    box.dblclick()
+    page.wait_for_timeout(250)
+    box.fill("")
+    box.fill(value)
+    box.press("Enter")
+    page.wait_for_timeout(400)
+    try:
+        current = (box.input_value() or "").strip()
+    except Exception:
+        current = ""
+    print(f"[RPA] {field_name} → typed {value!r} (field now {current!r})", flush=True)
+
+
 def _set_date_range_yesterday_to_today(page) -> None:
     """Global BI date pickers: From = yesterday, To = today (local date)."""
     viz = _viz(page)
     today = datetime.now()
     yesterday = today - timedelta(days=1)
-    # Calendar cells match like "11/30/" (month/day + trailing slash).
-    to_label = f"{today.month}/{today.day}/"
-    from_label = f"{yesterday.month}/{yesterday.day}/"
-    print(f"[RPA] Setting date range From {from_label} → To {to_label}", flush=True)
-
-    viz.get_by_role("textbox", name="To").wait_for(state="visible", timeout=120_000)
-    viz.get_by_role("textbox", name="To").click()
-    viz.get_by_text(to_label).click()
-
-    viz.get_by_role("textbox", name="From").click()
-    # Same-day recording used .nth(1); different days usually match once.
-    from_hits = viz.get_by_text(from_label)
-    if from_hits.count() > 1:
-        from_hits.nth(1).click()
-    else:
-        from_hits.click()
-    page.wait_for_timeout(800)
+    print(
+        f"[RPA] Setting date range From {_fmt_tableau_date(yesterday)} "
+        f"→ To {_fmt_tableau_date(today)}",
+        flush=True,
+    )
+    # Same order as your codegen: To first, then From.
+    _set_one_date(viz, page, "To", today)
+    _set_one_date(viz, page, "From", yesterday)
 
 
 def _download_crosstab_csv(page) -> None:

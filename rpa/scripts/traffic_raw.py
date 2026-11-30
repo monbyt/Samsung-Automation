@@ -147,12 +147,19 @@ def _set_date_range_yesterday_to_today(page) -> None:
     # Same order as your codegen: To first, then From.
     _set_one_date(viz, page, "To", today)
     _set_one_date(viz, page, "From", yesterday)
+    # Give Tableau time to re-query after the date filter changes.
+    print("[RPA] Waiting for viz to refresh after date change…", flush=True)
+    page.wait_for_timeout(8_000)
 
 
 def _download_crosstab_csv(page) -> None:
     viz = _viz(page)
-    viz.get_by_role("button", name="Download").wait_for(state="visible", timeout=120_000)
-    viz.get_by_role("button", name="Download").click()
+    download_btn = viz.get_by_role("button", name="Download")
+    download_btn.wait_for(state="visible", timeout=120_000)
+    # Extra beat so the toolbar is ready (not mid-refresh) before opening the menu.
+    page.wait_for_timeout(2_000)
+    download_btn.click()
+    page.wait_for_timeout(500)
     viz.get_by_text("Crosstab").click()
     viz.locator("label").filter(has_text="CSV").click()
     with page.expect_download(timeout=180_000) as download_info:

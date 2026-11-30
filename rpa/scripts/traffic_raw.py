@@ -107,7 +107,9 @@ def _login_if_needed(page) -> None:
 
 
 def _viz(page):
-    return page.locator('iframe[title="Data Visualization"]').content_frame
+    frame = page.locator('iframe[title="Data Visualization"]')
+    frame.wait_for(state="attached", timeout=120_000)
+    return frame.content_frame
 
 
 def _fmt_tableau_date(d: datetime) -> str:
@@ -115,18 +117,63 @@ def _fmt_tableau_date(d: datetime) -> str:
     return f"{d.month}/{d.day}/{d.year}"
 
 
+def _first_visible(locator):
+    """Return the first visible match (MX/VD/DA sometimes duplicate filter widgets)."""
+    n = locator.count()
+    if n == 0:
+        return None
+    for i in range(n):
+        el = locator.nth(i)
+        try:
+            if el.is_visible():
+                return el
+        except Exception:
+            continue
+    return locator.first
+
+
+def _date_box(viz, field_name: str):
+    """Locate From/To — role name first, then looser label match."""
+    exact = viz.get_by_role("textbox", name=re.compile(rf"^{re.escape(field_name)}$", re.I))
+    box = _first_visible(exact)
+    if box is not None:
+        return box
+    loose = viz.get_by_role("textbox", name=re.compile(re.escape(field_name), re.I))
+    box = _first_visible(loose)
+    if box is not None:
+        return box
+    # Some sheets expose the control without an accessible name — near the label.
+    labeled = viz.locator(
+        f'xpath=//*[normalize-space()="{field_name}"]'
+        f'/following::input[1] | //*[normalize-space()="{field_name}"]/..//input'
+    )
+    box = _first_visible(labeled)
+    if box is not None:
+        return box
+    raise RuntimeError(
+        f"Could not find date field {field_name!r} in the viz "
+        "(MX/VD/DA filters may still be loading)."
+    )
+
+
 def _set_one_date(viz, page, field_name: str, when: datetime) -> None:
-    """Double-click From/To to edit, type M/D/YYYY, press Enter."""
+    """Double-click From/To to edit, type M/D/YYYY with the keyboard, Enter."""
     value = _fmt_tableau_date(when)
-    box = viz.get_by_role("textbox", name=field_name)
+    box = _date_box(viz, field_name)
     box.wait_for(state="visible", timeout=120_000)
+    try:
+        box.scroll_into_view_if_needed(timeout=10_000)
+    except Exception:
+        pass
     # Tableau needs a double-click before the field becomes editable.
-    box.dblclick()
-    page.wait_for_timeout(250)
-    box.fill("")
-    box.fill(value)
-    box.press("Enter")
-    page.wait_for_timeout(400)
+    # .fill() is flaky on these widgets — Ctrl+A + keyboard type is reliable.
+    box.dblclick(timeout=30_000)
+    page.wait_for_timeout(350)
+    page.keyboard.press("Control+A")
+    page.wait_for_timeout(100)
+    page.keyboard.type(value, delay=35)
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(500)
     try:
         current = (box.input_value() or "").strip()
     except Exception:
@@ -136,7 +183,27 @@ def _set_one_date(viz, page, field_name: str, when: datetime) -> None:
 
 def _set_date_range_yesterday_to_today(page) -> None:
     """Global BI date pickers: From = yesterday, To = today (local date)."""
+    # MX / VD / DA paint filters later than ALLDIV — wait for the viz + To field.
+    page.locator('iframe[title="Data Visualization"]').wait_for(
+        state="attached", timeout=120_000
+    )
+    print("[RPA] Waiting for viz filters to render…", flush=True)
+    page.wait_for_timeout(5_000)
     viz = _viz(page)
+    # Poll until To appears (up to ~60s) so we don't race the sheet.
+    deadline = datetime.now().timestamp() + 60
+    last_err = None
+    while datetime.now().timestamp() < deadline:
+        try:
+            _date_box(viz, "To").wait_for(state="visible", timeout=3_000)
+            break
+        except Exception as exc:
+            last_err = exc
+            page.wait_for_timeout(1_500)
+            viz = _viz(page)
+    else:
+        raise RuntimeError(f"Date filters never appeared: {last_err}")
+
     today = datetime.now()
     yesterday = today - timedelta(days=1)
     print(

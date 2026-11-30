@@ -30,7 +30,8 @@ def _load_dotenv():
 _load_dotenv()
 
 # ── W1 / Order Extract ─────────────────────────────────────────
-DESKTOP_DIR = r"C:\Users\m.tasoglu\Desktop"
+# Live Windows box profile (override with env DESKTOP_DIR if needed).
+DESKTOP_DIR = os.environ.get("DESKTOP_DIR") or r"C:\Users\Daniel\Desktop"
 DOWNLOAD_DIR = os.path.join(DESKTOP_DIR, "Order-Extract")
 
 # Chrome profile that stays logged into W1 (created on first run)

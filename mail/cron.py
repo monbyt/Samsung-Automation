@@ -19,6 +19,12 @@ from db import record_monitor_run, init_db
 from mail.jobs_db import get_due_jobs, get_job, job_as_filter, mark_job_finished, seed_from_config
 from mail.reader import run_mail_check
 from parse_to_db import ingest_download
+from win_awake import (
+    clear_profile_locks,
+    is_session_locked,
+    nudge_input,
+    prevent_sleep,
+)
 
 _lock = threading.Lock()
 _running = False
@@ -247,9 +253,28 @@ def _run_due_scheduled_rpas():
 
 def tick():
     """Run all jobs that are due right now."""
+    # Keep Windows from locking the session between ticks — SendKeys to the
+    # native Save As dialog needs an unlocked desktop.
+    nudge_input()
     _reclaim_stale_rpa_work()
     due = get_due_jobs()
+    locked = is_session_locked() if due else False
     for job in due:
+        if locked:
+            msg = (
+                "Windows session is locked — mail job skipped. "
+                "Unlock the machine (or let the nudge_input/prevent_sleep "
+                "guards keep it awake)."
+            )
+            print(f"Job {job['job_id']} skipped: {msg}")
+            mark_job_finished(job["job_id"], "error", msg)
+            record_monitor_run({
+                "checked_at": datetime.now(),
+                "downloads": [],
+                "errors": [msg],
+                "job_id": job["job_id"],
+            })
+            continue
         try:
             run_job(job["job_id"])
         except Exception:
@@ -279,6 +304,17 @@ def scheduler_loop():
 
     init_db()
     seed_from_config()
+    # Keep display + system awake for as long as the scheduler process lives.
+    if prevent_sleep():
+        print("Awake guard: Windows sleep / display-off disabled for this process.")
+    # A Chrome killed by a lock-mid-run leaves SingletonLock behind and the
+    # next persistent_context launch hangs. Clear stale locks at startup.
+    try:
+        n = clear_profile_locks(config.PROFILE_DIR)
+        if n:
+            print(f"Cleared {n} stale Chrome profile lock file(s) in {config.PROFILE_DIR}")
+    except Exception as e:
+        print(f"Profile lock cleanup skipped: {e}", flush=True)
     from rpa.jobs_db import seed_from_config as seed_rpa
     seed_rpa()
     try:

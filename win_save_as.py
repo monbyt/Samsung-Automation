@@ -215,6 +215,23 @@ def dismiss_save_as_dialog(timeout=60, directory=None):
         print("Save As helper only runs on Windows.")
         return False
 
+    # SendKeys cannot deliver input while the Windows session is locked —
+    # SetForegroundWindow silently fails and keystrokes get swallowed by the
+    # secure desktop, so the dialog hangs open and the download never lands.
+    # Fail fast with a clear message instead of timing out in 20s increments.
+    try:
+        from win_awake import is_session_locked
+
+        if is_session_locked():
+            print(
+                "  [SaveAs] Session is locked — aborting. Unlock Windows "
+                "or keep it awake (prevent_sleep / nudge_input run from "
+                "the mail scheduler)."
+            )
+            return False
+    except Exception:
+        pass
+
     folder_msg = f" → {directory}" if directory else ""
     print(f"Looking for Save As dialog{folder_msg}...")
     deadline = time.time() + timeout

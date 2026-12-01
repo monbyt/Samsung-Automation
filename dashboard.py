@@ -26,7 +26,7 @@ from mail.jobs_db import (
 )
 from rpa.jobs_db import (
     add_rpa_job, delete_rpa_job, get_rpa_job, list_rpa_jobs, rpa_by_mail_job,
-    seed_from_config as seed_rpa, update_rpa_job,
+    rpa_slot_options, seed_from_config as seed_rpa, update_rpa_job,
 )
 from parse_to_db import ingest_download, parse_file
 from sqlalchemy import create_engine, inspect, text
@@ -1253,7 +1253,7 @@ def rpa_list():
       <td>{{ r.tool }}</td>
       <td class="muted" style="max-width:220px;word-break:break-all">{{ r.start_url or '—' }}</td>
       <td>{% if r.trigger_mail_job %}<span class="pill">{{ r.trigger_mail_job }}</span>{% else %}<span class="muted">Manual</span>{% endif %}</td>
-      <td>{% if r.schedule_enabled %}<span class="ok">daily {{ r.schedule_time }}</span>{% if r.next_run %}<br><span class="muted">{{ r.next_run }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{% if r.schedule_enabled %}{% if r.interval_minutes %}<span class="ok">every {{ r.interval_minutes }}m</span><br><span class="muted">{{ r.slot_label }}</span>{% else %}<span class="ok">daily {{ r.schedule_time }}</span>{% endif %}{% if r.next_run %}<br><span class="muted">{{ r.next_run }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
       <td>{% if r.next_rpa %}<span class="pill" title="{{ r.next_rpa }}">→ {{ r.next_rpa_name or r.next_rpa }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
       <td>{% if r.tool == 'codegen' %}{% if r.has_script %}<span class="ok">saved</span>{% else %}<span class="err">not recorded</span>{% endif %}{% else %}<span class="muted">built-in</span>{% endif %}</td>
       <td>{{ r.last_run or '—' }}</td>
@@ -1407,6 +1407,8 @@ def rpa_edit(rpa_id):
 
     if request.method == "POST":
         try:
+            schedule_mode = (request.form.get("schedule_mode", "daily") or "daily").strip()
+            interval_raw = (request.form.get("interval_minutes", "") or "").strip()
             fields = dict(
                 name=request.form["name"].strip(),
                 description=request.form.get("description", "").strip(),
@@ -1415,13 +1417,23 @@ def rpa_edit(rpa_id):
                 enabled=request.form.get("enabled") == "on",
                 schedule_enabled=request.form.get("schedule_enabled") == "on",
                 schedule_time=request.form.get("schedule_time", "").strip(),
+                interval_minutes=int(interval_raw) if (schedule_mode == "interval" and interval_raw.isdigit()) else 0,
+                schedule_offset_minutes=int(request.form.get("schedule_offset_minutes", "0") or 0),
             )
+            if schedule_mode != "interval":
+                fields["interval_minutes"] = 0
+                fields["schedule_offset_minutes"] = 0
+            else:
+                fields["schedule_time"] = ""
             if job["tool"] == "codegen":
                 fields["start_url"] = request.form.get("start_url", "").strip()
                 fields["upload_folder"] = request.form.get("upload_folder", "").strip()
                 fields["download_folder"] = request.form.get("download_folder", "").strip()
-            if fields["schedule_enabled"] and not fields["schedule_time"]:
-                raise ValueError("Pick a daily time, or turn off the schedule checkbox.")
+            if fields["schedule_enabled"]:
+                if schedule_mode == "interval" and not fields["interval_minutes"]:
+                    raise ValueError("Enter minutes (≥5) or switch the schedule off.")
+                if schedule_mode == "daily" and not fields["schedule_time"]:
+                    raise ValueError("Pick a daily time, or turn off the schedule checkbox.")
             update_rpa_job(rpa_id, **fields)
             job = get_rpa_job(rpa_id) or job
             if job["tool"] == "codegen" and "script" in request.form:
@@ -1475,14 +1487,38 @@ def rpa_edit(rpa_id):
     <div class="form-row"><label>Notes</label>
       <input type="text" name="description" value="{{ job.description }}"></div>
     <div class="panel" style="margin:14px 0;padding:12px;border:1px solid #2a3142;border-radius:8px;background:#151a24">
-      <h3 style="margin:0 0 8px;font-size:14px">Daily schedule (optional)</h3>
+      <h3 style="margin:0 0 8px;font-size:14px">Schedule (optional)</h3>
       <p class="muted" style="margin:0 0 10px;line-height:1.45">
-        Runs this RPA every day at the time below while the dashboard is open
-        (same scheduler as mail cron). Works without a mail trigger — useful for BI jobs.
+        Runs this RPA on its own clock, independent of mail triggers. Either daily at a
+        fixed time, or every N minutes on a 5-minute grid with a staggered slot — so
+        the four BI traffic jobs (MX / VD / DA / RAW) can run back-to-back by picking
+        different slots (12:00, 12:05, 12:10, 12:15…).
       </p>
-      <div class="form-row"><label><input type="checkbox" name="schedule_enabled" {{ 'checked' if job.schedule_enabled else '' }}> Run on a daily schedule</label></div>
-      <div class="form-row"><label>Time (24h, local PC clock)</label>
-        <input type="time" name="schedule_time" value="{{ job.schedule_time or '08:00' }}"></div>
+      <div class="form-row"><label><input type="checkbox" name="schedule_enabled" {{ 'checked' if job.schedule_enabled else '' }}> Run on a schedule</label></div>
+      <div class="form-row"><label>Mode</label>
+        <select name="schedule_mode" onchange="document.getElementById('rpa-sched-daily').style.display=this.value==='daily'?'':'none';document.getElementById('rpa-sched-interval').style.display=this.value==='interval'?'':'none';">
+          <option value="daily" {{ 'selected' if job.schedule_mode != 'interval' else '' }}>Daily at a fixed time</option>
+          <option value="interval" {{ 'selected' if job.schedule_mode == 'interval' else '' }}>Repeat every N minutes</option>
+        </select>
+      </div>
+      <div id="rpa-sched-daily" style="{{ 'display:none' if job.schedule_mode == 'interval' else '' }}">
+        <div class="form-row"><label>Time (24h, local PC clock)</label>
+          <input type="time" name="schedule_time" value="{{ job.schedule_time or '08:00' }}"></div>
+      </div>
+      <div id="rpa-sched-interval" style="{{ '' if job.schedule_mode == 'interval' else 'display:none' }}">
+        <div class="form-row"><label>Repeat every (minutes)</label>
+          <input type="number" name="interval_minutes" value="{{ job.interval_minutes or 60 }}" min="5" step="5">
+          <p class="muted">Snaps to the clock on a 5-minute grid.</p>
+        </div>
+        <div class="form-row"><label>Clock slot</label>
+          <select name="schedule_offset_minutes">
+            {% for off, label in rpa_slots %}
+            <option value="{{ off }}" {{ 'selected' if job.schedule_offset_minutes == off else '' }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <p class="muted">Pick a different slot for each parallel RPA to stagger them (e.g. MX 12:00, VD 12:05, DA 12:10, RAW 12:15).</p>
+        </div>
+      </div>
       {% if job.schedule_enabled and job.next_run %}
       <p class="muted">Next run: {{ job.next_run }}</p>
       {% endif %}
@@ -1503,7 +1539,9 @@ def rpa_edit(rpa_id):
         "Edit RPA", "rpa", body,
         job=job, mail_jobs=mail_jobs, error=error, msg=msg,
         script_text=script_text, script_saved=script_saved,
-        rpa_jobs=rpa_jobs_list, meta_refresh=0,
+        rpa_jobs=rpa_jobs_list,
+        rpa_slots=rpa_slot_options(job.get("interval_minutes") or 60),
+        meta_refresh=0,
     )
 
 

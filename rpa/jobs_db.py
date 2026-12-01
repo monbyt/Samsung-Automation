@@ -41,9 +41,13 @@ rpa_jobs = Table(
     Column("last_message", Text),
     Column("created_at", DateTime),
     Column("next_rpa", String(64)),
-    # Daily clock schedule (optional) — independent of mail triggers.
+    # Clock schedule (optional) — independent of mail triggers.
+    # Daily mode:   schedule_enabled=1, schedule_time="HH:MM"
+    # Interval mode: schedule_enabled=1, interval_minutes>0 + schedule_offset_minutes
     Column("schedule_enabled", Integer, default=0),
-    Column("schedule_time", String(8)),  # "HH:MM" 24h local
+    Column("schedule_time", String(8)),  # "HH:MM" 24h local (daily mode)
+    Column("interval_minutes", Integer),  # repeat every N minutes (interval mode)
+    Column("schedule_offset_minutes", Integer, default=0),  # clock slot within interval
     Column("next_run", DateTime),
 )
 
@@ -76,6 +80,12 @@ def _migrate_rpa_columns():
             )
         if "schedule_time" not in cols:
             conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN schedule_time VARCHAR(8)"))
+        if "interval_minutes" not in cols:
+            conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN interval_minutes INTEGER"))
+        if "schedule_offset_minutes" not in cols:
+            conn.execute(
+                sqltext("ALTER TABLE rpa_jobs ADD COLUMN schedule_offset_minutes INTEGER DEFAULT 0")
+            )
         if "next_run" not in cols:
             conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN next_run DATETIME"))
         conn.execute(
@@ -119,6 +129,52 @@ def next_daily_run(from_time: datetime | None, schedule_time: str) -> datetime |
     return candidate
 
 
+def _mail_helpers():
+    """Reuse mail's clock-grid helpers so RPA uses the same slot math."""
+    from mail.jobs_db import (
+        _snap_interval_minutes, next_clock_run, slot_label, slot_options,
+    )
+    return _snap_interval_minutes, next_clock_run, slot_label, slot_options
+
+
+def snap_interval_minutes(minutes) -> int:
+    snap, _, _, _ = _mail_helpers()
+    return snap(minutes)
+
+
+def next_interval_run(from_time: datetime | None, interval_minutes, offset_minutes) -> datetime | None:
+    if not interval_minutes:
+        return None
+    _, next_clock_run, _, _ = _mail_helpers()
+    return next_clock_run(from_time or datetime.now(), interval_minutes, offset_minutes or 0)
+
+
+def rpa_slot_label(offset_minutes, interval_minutes) -> str:
+    if not interval_minutes:
+        return ""
+    _, _, slot_label, _ = _mail_helpers()
+    return slot_label(offset_minutes, interval_minutes)
+
+
+def rpa_slot_options(interval_minutes):
+    if not interval_minutes:
+        return []
+    _, _, _, slot_options = _mail_helpers()
+    return slot_options(interval_minutes)
+
+
+def _next_scheduled_run(job: dict, from_time: datetime | None = None) -> datetime | None:
+    """Pick the right next_run for a job based on its schedule fields."""
+    if not job.get("schedule_enabled"):
+        return None
+    interval = int(job.get("interval_minutes") or 0)
+    if interval > 0:
+        return next_interval_run(
+            from_time, interval, job.get("schedule_offset_minutes") or 0
+        )
+    return next_daily_run(from_time, job.get("schedule_time") or "")
+
+
 def _normalize_rpa_id(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_]+", "_", (raw or "").strip().lower())
     slug = re.sub(r"_+", "_", slug).strip("_")
@@ -132,7 +188,10 @@ def _normalize_rpa_id(raw: str) -> str:
 def _row_to_dict(row):
     schedule_enabled = bool(getattr(row, "schedule_enabled", 0) or 0)
     schedule_time = (getattr(row, "schedule_time", None) or "") or ""
+    interval_minutes = int(getattr(row, "interval_minutes", None) or 0)
+    schedule_offset = int(getattr(row, "schedule_offset_minutes", None) or 0)
     next_run = getattr(row, "next_run", None)
+    schedule_mode = "interval" if interval_minutes > 0 else "daily"
     return {
         "id": row.id,
         "rpa_id": row.rpa_id,
@@ -147,6 +206,10 @@ def _row_to_dict(row):
         "enabled": bool(row.enabled),
         "schedule_enabled": schedule_enabled,
         "schedule_time": schedule_time,
+        "interval_minutes": interval_minutes,
+        "schedule_offset_minutes": schedule_offset,
+        "schedule_mode": schedule_mode,
+        "slot_label": rpa_slot_label(schedule_offset, interval_minutes) if interval_minutes else "",
         "next_run": next_run,
         "last_run": row.last_run,
         "last_status": row.last_status,
@@ -390,7 +453,9 @@ def update_rpa_job(rpa_id: str, **fields):
     allowed = {
         "name", "description", "trigger_mail_job", "enabled", "start_url",
         "upload_folder", "download_folder", "next_rpa",
-        "schedule_enabled", "schedule_time", "next_run",
+        "schedule_enabled", "schedule_time",
+        "interval_minutes", "schedule_offset_minutes",
+        "next_run",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
     if not updates:
@@ -405,22 +470,25 @@ def update_rpa_job(rpa_id: str, **fields):
         updates["start_url"] = updates["start_url"].strip()
     if "schedule_time" in updates:
         updates["schedule_time"] = normalize_schedule_time(updates["schedule_time"] or "")
+    if "interval_minutes" in updates:
+        raw = updates["interval_minutes"]
+        raw_int = int(raw or 0)
+        updates["interval_minutes"] = snap_interval_minutes(raw_int) if raw_int > 0 else 0
+    if "schedule_offset_minutes" in updates:
+        updates["schedule_offset_minutes"] = max(0, int(updates["schedule_offset_minutes"] or 0))
 
-    # Recompute next_run when schedule toggled/time changed (unless caller set next_run).
-    if "next_run" not in updates and (
-        "schedule_enabled" in updates or "schedule_time" in updates
-    ):
-        current = get_rpa_job(rpa_id) or {}
-        sched_on = updates.get(
-            "schedule_enabled",
-            current.get("schedule_enabled"),
+    # Recompute next_run when any schedule field changed (unless caller set next_run).
+    schedule_touched = any(
+        k in updates for k in (
+            "schedule_enabled", "schedule_time",
+            "interval_minutes", "schedule_offset_minutes",
         )
-        sched_on = bool(sched_on)
-        hhmm = updates.get("schedule_time", current.get("schedule_time") or "")
-        if sched_on and hhmm:
-            updates["next_run"] = next_daily_run(datetime.now(), hhmm)
-        else:
-            updates["next_run"] = None
+    )
+    if "next_run" not in updates and schedule_touched:
+        current = get_rpa_job(rpa_id) or {}
+        merged = {**current, **updates}
+        merged["schedule_enabled"] = bool(merged.get("schedule_enabled"))
+        updates["next_run"] = _next_scheduled_run(merged, datetime.now())
 
     _ensure_tables()
     with engine.begin() as conn:
@@ -446,13 +514,15 @@ def get_due_scheduled_rpas(now: datetime | None = None) -> list[dict]:
 
 
 def claim_scheduled_rpa(rpa_id: str, now: datetime | None = None) -> bool:
-    """Advance next_run to tomorrow so the tick cannot double-fire. Returns True if claimed."""
+    """Advance next_run past `now` so the tick cannot double-fire. Returns True if claimed."""
     _ensure_tables()
     now = now or datetime.now()
     job = get_rpa_job(rpa_id)
-    if not job or not job.get("schedule_enabled") or not job.get("schedule_time"):
+    if not job or not job.get("schedule_enabled"):
         return False
-    nxt = next_daily_run(now, job["schedule_time"])
+    if not (job.get("interval_minutes") or job.get("schedule_time")):
+        return False
+    nxt = _next_scheduled_run(job, now)
     with engine.begin() as conn:
         result = conn.execute(
             update(rpa_jobs)

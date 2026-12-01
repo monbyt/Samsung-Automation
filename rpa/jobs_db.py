@@ -48,6 +48,8 @@ rpa_jobs = Table(
     Column("schedule_time", String(8)),  # "HH:MM" 24h local (daily mode)
     Column("interval_minutes", Integer),  # repeat every N minutes (interval mode)
     Column("schedule_offset_minutes", Integer, default=0),  # clock slot within interval
+    Column("schedule_window_start", String(8)),  # "HH:MM" — skip runs before this (interval mode)
+    Column("schedule_window_end", String(8)),    # "HH:MM" — skip runs after this  (interval mode)
     Column("next_run", DateTime),
 )
 
@@ -86,6 +88,10 @@ def _migrate_rpa_columns():
             conn.execute(
                 sqltext("ALTER TABLE rpa_jobs ADD COLUMN schedule_offset_minutes INTEGER DEFAULT 0")
             )
+        if "schedule_window_start" not in cols:
+            conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN schedule_window_start VARCHAR(8)"))
+        if "schedule_window_end" not in cols:
+            conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN schedule_window_end VARCHAR(8)"))
         if "next_run" not in cols:
             conn.execute(sqltext("ALTER TABLE rpa_jobs ADD COLUMN next_run DATETIME"))
         conn.execute(
@@ -142,11 +148,74 @@ def snap_interval_minutes(minutes) -> int:
     return snap(minutes)
 
 
-def next_interval_run(from_time: datetime | None, interval_minutes, offset_minutes) -> datetime | None:
+def _parse_hm(raw: str):
+    """Return (hour, minute) for 'HH:MM' / '7:00' / '8:00 AM'; '' → None."""
+    if not raw:
+        return None
+    try:
+        hhmm = normalize_schedule_time(raw)
+    except Exception:
+        return None
+    if not hhmm:
+        return None
+    hh, mm = map(int, hhmm.split(":"))
+    return hh, mm
+
+
+def _in_window(dt: datetime, start_hm, end_hm) -> bool:
+    """Is dt inside [start, end] on its own day? Same-day window only."""
+    if not start_hm or not end_hm:
+        return True
+    s = dt.replace(hour=start_hm[0], minute=start_hm[1], second=0, microsecond=0)
+    e = dt.replace(hour=end_hm[0], minute=end_hm[1], second=0, microsecond=0)
+    if e < s:
+        s, e = e, s
+    return s <= dt <= e
+
+
+def _bump_to_window(dt: datetime, start_hm, end_hm) -> datetime:
+    """Return the earliest datetime ≥ dt that falls inside the daily window.
+
+    When dt is outside the window we park one minute *before* the window open,
+    so next_clock_run's internal +1 min snap lands exactly on the start slot.
+    """
+    if not start_hm or not end_hm:
+        return dt
+    s_h, s_m = start_hm
+    e_h, e_m = end_hm
+    if (e_h, e_m) < (s_h, s_m):
+        s_h, s_m, e_h, e_m = e_h, e_m, s_h, s_m
+    start_today = dt.replace(hour=s_h, minute=s_m, second=0, microsecond=0)
+    end_today = dt.replace(hour=e_h, minute=e_m, second=0, microsecond=0)
+    one_min = timedelta(minutes=1)
+    if dt < start_today:
+        return start_today - one_min
+    if dt > end_today:
+        return (start_today + timedelta(days=1)) - one_min
+    return dt
+
+
+def next_interval_run(
+    from_time: datetime | None,
+    interval_minutes,
+    offset_minutes,
+    window_start: str = "",
+    window_end: str = "",
+) -> datetime | None:
     if not interval_minutes:
         return None
     _, next_clock_run, _, _ = _mail_helpers()
-    return next_clock_run(from_time or datetime.now(), interval_minutes, offset_minutes or 0)
+    base = from_time or datetime.now()
+    start_hm = _parse_hm(window_start)
+    end_hm = _parse_hm(window_end)
+    # Iterate: snap to clock grid, then bump out of any gap, then re-snap.
+    for _ in range(8):
+        base = _bump_to_window(base, start_hm, end_hm)
+        candidate = next_clock_run(base, interval_minutes, offset_minutes or 0)
+        if _in_window(candidate, start_hm, end_hm):
+            return candidate
+        base = candidate
+    return candidate
 
 
 def rpa_slot_label(offset_minutes, interval_minutes) -> str:
@@ -170,7 +239,10 @@ def _next_scheduled_run(job: dict, from_time: datetime | None = None) -> datetim
     interval = int(job.get("interval_minutes") or 0)
     if interval > 0:
         return next_interval_run(
-            from_time, interval, job.get("schedule_offset_minutes") or 0
+            from_time, interval,
+            job.get("schedule_offset_minutes") or 0,
+            job.get("schedule_window_start") or "",
+            job.get("schedule_window_end") or "",
         )
     return next_daily_run(from_time, job.get("schedule_time") or "")
 
@@ -190,6 +262,8 @@ def _row_to_dict(row):
     schedule_time = (getattr(row, "schedule_time", None) or "") or ""
     interval_minutes = int(getattr(row, "interval_minutes", None) or 0)
     schedule_offset = int(getattr(row, "schedule_offset_minutes", None) or 0)
+    window_start = (getattr(row, "schedule_window_start", None) or "") or ""
+    window_end = (getattr(row, "schedule_window_end", None) or "") or ""
     next_run = getattr(row, "next_run", None)
     schedule_mode = "interval" if interval_minutes > 0 else "daily"
     return {
@@ -208,6 +282,8 @@ def _row_to_dict(row):
         "schedule_time": schedule_time,
         "interval_minutes": interval_minutes,
         "schedule_offset_minutes": schedule_offset,
+        "schedule_window_start": window_start,
+        "schedule_window_end": window_end,
         "schedule_mode": schedule_mode,
         "slot_label": rpa_slot_label(schedule_offset, interval_minutes) if interval_minutes else "",
         "next_run": next_run,
@@ -455,6 +531,7 @@ def update_rpa_job(rpa_id: str, **fields):
         "upload_folder", "download_folder", "next_rpa",
         "schedule_enabled", "schedule_time",
         "interval_minutes", "schedule_offset_minutes",
+        "schedule_window_start", "schedule_window_end",
         "next_run",
     }
     updates = {k: v for k, v in fields.items() if k in allowed}
@@ -476,12 +553,17 @@ def update_rpa_job(rpa_id: str, **fields):
         updates["interval_minutes"] = snap_interval_minutes(raw_int) if raw_int > 0 else 0
     if "schedule_offset_minutes" in updates:
         updates["schedule_offset_minutes"] = max(0, int(updates["schedule_offset_minutes"] or 0))
+    for wkey in ("schedule_window_start", "schedule_window_end"):
+        if wkey in updates:
+            raw = (updates[wkey] or "").strip()
+            updates[wkey] = normalize_schedule_time(raw) if raw else ""
 
     # Recompute next_run when any schedule field changed (unless caller set next_run).
     schedule_touched = any(
         k in updates for k in (
             "schedule_enabled", "schedule_time",
             "interval_minutes", "schedule_offset_minutes",
+            "schedule_window_start", "schedule_window_end",
         )
     )
     if "next_run" not in updates and schedule_touched:

@@ -1253,7 +1253,7 @@ def rpa_list():
       <td>{{ r.tool }}</td>
       <td class="muted" style="max-width:220px;word-break:break-all">{{ r.start_url or '—' }}</td>
       <td>{% if r.trigger_mail_job %}<span class="pill">{{ r.trigger_mail_job }}</span>{% else %}<span class="muted">Manual</span>{% endif %}</td>
-      <td>{% if r.schedule_enabled %}{% if r.interval_minutes %}<span class="ok">every {{ r.interval_minutes }}m</span><br><span class="muted">{{ r.slot_label }}</span>{% else %}<span class="ok">daily {{ r.schedule_time }}</span>{% endif %}{% if r.next_run %}<br><span class="muted">{{ r.next_run }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td>{% if r.schedule_enabled %}{% if r.interval_minutes %}<span class="ok">every {{ r.interval_minutes }}m</span><br><span class="muted">{{ r.slot_label }}</span>{% if r.schedule_window_start and r.schedule_window_end %}<br><span class="muted">{{ r.schedule_window_start }}–{{ r.schedule_window_end }}</span>{% endif %}{% else %}<span class="ok">daily {{ r.schedule_time }}</span>{% endif %}{% if r.next_run %}<br><span class="muted">{{ r.next_run }}</span>{% endif %}{% else %}<span class="muted">—</span>{% endif %}</td>
       <td>{% if r.next_rpa %}<span class="pill" title="{{ r.next_rpa }}">→ {{ r.next_rpa_name or r.next_rpa }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
       <td>{% if r.tool == 'codegen' %}{% if r.has_script %}<span class="ok">saved</span>{% else %}<span class="err">not recorded</span>{% endif %}{% else %}<span class="muted">built-in</span>{% endif %}</td>
       <td>{{ r.last_run or '—' }}</td>
@@ -1419,10 +1419,14 @@ def rpa_edit(rpa_id):
                 schedule_time=request.form.get("schedule_time", "").strip(),
                 interval_minutes=int(interval_raw) if (schedule_mode == "interval" and interval_raw.isdigit()) else 0,
                 schedule_offset_minutes=int(request.form.get("schedule_offset_minutes", "0") or 0),
+                schedule_window_start=request.form.get("schedule_window_start", "").strip(),
+                schedule_window_end=request.form.get("schedule_window_end", "").strip(),
             )
             if schedule_mode != "interval":
                 fields["interval_minutes"] = 0
                 fields["schedule_offset_minutes"] = 0
+                fields["schedule_window_start"] = ""
+                fields["schedule_window_end"] = ""
             else:
                 fields["schedule_time"] = ""
             if job["tool"] == "codegen":
@@ -1518,6 +1522,15 @@ def rpa_edit(rpa_id):
           </select>
           <p class="muted">Pick a different slot for each parallel RPA to stagger them (e.g. MX 12:00, VD 12:05, DA 12:10, RAW 12:15).</p>
         </div>
+        <div class="form-row" style="display:flex;gap:14px;align-items:flex-end">
+          <div style="flex:1"><label>Only run between</label>
+            <input type="time" name="schedule_window_start" value="{{ job.schedule_window_start or '07:00' }}">
+          </div>
+          <div style="flex:1"><label>and</label>
+            <input type="time" name="schedule_window_end" value="{{ job.schedule_window_end or '20:00' }}">
+          </div>
+        </div>
+        <p class="muted">Runs that would fire outside this window skip to the next window open. Leave both blank to run 24/7.</p>
       </div>
       {% if job.schedule_enabled and job.next_run %}
       <p class="muted">Next run: {{ job.next_run }}</p>

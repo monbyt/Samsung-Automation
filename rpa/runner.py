@@ -4,13 +4,101 @@ Run RPA tools — manually or after a mail job finishes.
 import json
 import os
 import shutil
+import socket
 import sys
+import time
 import traceback
 from datetime import datetime
 from typing import Optional, Tuple
 
 import config
 from rpa.jobs_db import get_rpa_job, list_for_mail_job, mark_rpa_finished, get_next_rpa
+
+
+# Transient failures a worker subprocess can recover from with a fresh browser.
+_WORKER_RETRY_HINTS = (
+    "bind()",
+    "Only one usage of each socket address",
+    "WinError 10048",
+    "0x2740",
+    "Address already in use",
+    "Cannot start http server for devtools",
+    "Target page, context or browser has been closed",
+    "Target closed",
+    "has been closed",
+    "Browser closed",
+    "ProfileInUseError",
+    "SingletonLock",
+    "ProcessSingleton",
+    "Chrome failed to start",
+    "net::ERR_CONNECTION_RESET",
+    "net::ERR_CONNECTION_CLOSED",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "Protocol error",
+    "chromium browser ended before an event loop iteration",
+    # Hard-crash signature when Python / Chrome died before writing results.
+    "no result file",
+)
+
+
+def _pick_free_port_runner() -> int:
+    """Kernel-assigned loopback port — same trick as codegen, used by the parent."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _worker_max_attempts() -> int:
+    try:
+        return max(1, int(getattr(config, "RPA_WORKER_MAX_ATTEMPTS", 0) or
+                           os.environ.get("RPA_WORKER_MAX_ATTEMPTS", "3")))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _looks_transient(message: str) -> bool:
+    msg = message or ""
+    return any(h in msg for h in _WORKER_RETRY_HINTS)
+
+
+def _kill_leftover_chrome_for_profile(profile_dir: str) -> None:
+    """Best-effort: close any Chromium that still holds this profile dir.
+
+    Called before a retry so the stale SingletonLock cleanup is not undone by
+    an undead process. Never raises — a failed kill just means the next launch
+    retries port/profile and probably still works.
+    """
+    if not profile_dir:
+        return
+    try:
+        import subprocess as _sp
+    except Exception:
+        return
+    try:
+        if sys.platform == "win32":
+            # Match chrome / chromium whose command line references the profile dir.
+            # /F forces. Silence output; a non-match exit code is fine.
+            cmd = (
+                'wmic process where '
+                f'"CommandLine like \'%%{profile_dir}%%\' and '
+                '(Name=\'chrome.exe\' or Name=\'chromium.exe\')" delete'
+            )
+            _sp.run(cmd, shell=True, timeout=10, check=False,
+                    capture_output=True)
+        else:
+            _sp.run(
+                ["pkill", "-f", profile_dir],
+                timeout=10, check=False, capture_output=True,
+            )
+    except Exception:
+        pass
 
 _UPLOAD_EXT = (".xlsx", ".xls", ".xlsm", ".csv")
 
@@ -971,11 +1059,17 @@ def trigger_for_mail_job(
                 "upload_dir": w_upload,
                 "download_dir": w_download,
                 "chrome_profile": chrome_profile,
-                "chrome_port": 9330 + i,
+                # Hardcoding 9330+i caused the parallel-run bind() errors —
+                # two parallel RPAs (traffic_mx + traffic_da) collided on the
+                # same port. The child also re-picks a free port on each
+                # Chrome launch attempt, so this value is a starting hint.
+                "chrome_port": _pick_free_port_runner(),
                 "label": label,
                 "work_id": enq.get("work_id"),
                 "mail_job_id": mail_job_id,
                 "pipeline_run_id": pipeline_run_id,
+                "attempt": 1,
+                "max_attempts": _worker_max_attempts(),
             })
 
         if not payloads:
@@ -992,14 +1086,16 @@ def trigger_for_mail_job(
             )
 
         if workers <= 1:
-            for payload in payloads:
+            serial_queue = list(payloads)
+            while serial_queue:
+                payload = serial_queue.pop(0)
                 check_cancelled()
                 if payload.get("chrome_profile"):
                     os.environ["RPA_CHROME_PROFILE"] = payload["chrome_profile"]
-                if payload.get("chrome_port"):
-                    os.environ["RPA_CHROME_DEBUG_PORT"] = str(payload["chrome_port"])
+                # Let the child pick a fresh free port on each Chrome launch.
+                os.environ.pop("RPA_CHROME_DEBUG_PORT", None)
                 try:
-                    results.append(_parallel_worker(payload))
+                    result = _parallel_worker(payload)
                 except PipelineCancelled as e:
                     results.append({
                         "rpa_id": rpa_id,
@@ -1008,11 +1104,51 @@ def trigger_for_mail_job(
                     })
                     raise
                 except Exception as e:
-                    results.append({
+                    result = {
                         "rpa_id": rpa_id,
                         "status": "error",
                         "message": str(e),
-                    })
+                        "trace": traceback.format_exc()[-500:],
+                    }
+                attempt = int(payload.get("attempt") or 1)
+                max_attempts = int(payload.get("max_attempts")
+                                   or _worker_max_attempts())
+                msg = (
+                    str(result.get("message") or "") + " "
+                    + str(result.get("trace") or "")
+                )
+                if (
+                    (result.get("status") or "").lower() in ("error", "failed")
+                    and attempt < max_attempts
+                    and _looks_transient(msg)
+                ):
+                    _log(
+                        f"Serial worker attempt {attempt}/{max_attempts} "
+                        f"failed transiently — retrying: "
+                        f"{(result.get('message') or '').strip()[:200]}"
+                    )
+                    _kill_leftover_chrome_for_profile(
+                        payload.get("chrome_profile") or ""
+                    )
+                    retry = dict(payload)
+                    retry["attempt"] = attempt + 1
+                    retry["chrome_port"] = _pick_free_port_runner()
+                    retry["chrome_profile"] = _chrome_profile_dir(
+                        attempt + 1,
+                        datetime.now().strftime("%H%M%S_r"),
+                    )
+                    try:
+                        from rpa.work_queue import requeue_for_retry
+                        requeue_for_retry(
+                            retry.get("work_id") or "",
+                            attempt=retry["attempt"],
+                            reason=(result.get("message") or "")[:400],
+                        )
+                    except Exception as e:
+                        _log(f"Could not re-queue serial work item: {e}")
+                    serial_queue.insert(0, retry)
+                    continue
+                results.append(result)
             _purge_stale_worker_dirs(
                 base_upload, base_download, token=token, min_age_s=0
             )
@@ -1034,7 +1170,7 @@ def trigger_for_mail_job(
                     if rc is None:
                         still.append((proc, payload, result_path))
                         continue
-                    results.append(_read_worker_result(result_path, payload, rc))
+                    result = _read_worker_result(result_path, payload, rc)
                     try:
                         from rpa.hang_alert import unregister_worker
                         unregister_worker(proc.pid)
@@ -1044,6 +1180,47 @@ def trigger_for_mail_job(
                         f"Worker PID {proc.pid} finished ({rc}) · "
                         f"{os.path.basename(payload.get('upload_file') or '')}"
                     )
+                    attempt = int(payload.get("attempt") or 1)
+                    max_attempts = int(payload.get("max_attempts")
+                                       or _worker_max_attempts())
+                    status = (result.get("status") or "").lower()
+                    msg = str(result.get("message") or "") + " " + str(
+                        result.get("trace") or ""
+                    )
+                    if (
+                        status in ("error", "failed")
+                        and attempt < max_attempts
+                        and _looks_transient(msg)
+                    ):
+                        _log(
+                            f"Worker attempt {attempt}/{max_attempts} failed "
+                            f"transiently — retrying "
+                            f"({os.path.basename(payload.get('upload_file') or '')}): "
+                            f"{(result.get('message') or '').strip()[:200]}"
+                        )
+                        _kill_leftover_chrome_for_profile(
+                            payload.get("chrome_profile") or ""
+                        )
+                        from rpa.work_queue import requeue_for_retry
+                        retry_payload = dict(payload)
+                        retry_payload["attempt"] = attempt + 1
+                        retry_payload["chrome_port"] = _pick_free_port_runner()
+                        # Fresh profile avoids any lingering lock files.
+                        retry_payload["chrome_profile"] = _chrome_profile_dir(
+                            attempt + 1,
+                            datetime.now().strftime("%H%M%S_r"),
+                        )
+                        try:
+                            requeue_for_retry(
+                                retry_payload.get("work_id") or "",
+                                attempt=retry_payload["attempt"],
+                                reason=(result.get("message") or "")[:400],
+                            )
+                        except Exception as e:
+                            _log(f"Could not re-queue work item: {e}")
+                        queue.append(retry_payload)
+                        continue
+                    results.append(result)
                 active = still
                 now = time.time()
                 if active and now - last_heartbeat >= 8:

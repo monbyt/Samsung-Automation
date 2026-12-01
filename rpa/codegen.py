@@ -4,12 +4,102 @@ Playwright codegen — record, save, and run custom RPA scripts.
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from datetime import datetime
 from typing import Optional
 
 import config
+
+# Bind errors look different on Windows vs Linux; match any of them.
+_BIND_ERROR_HINTS = (
+    "bind()",
+    "Only one usage of each socket address",
+    "WinError 10048",
+    "0x2740",
+    "Address already in use",
+    "ADDRINUSE",
+    "Cannot start http server for devtools",
+)
+
+# Chrome / Playwright transient launch failures (profile locked, crashed before CDP ready).
+_LAUNCH_RETRY_HINTS = (
+    "Target page, context or browser has been closed",
+    "Target closed",
+    "has been closed",
+    "Browser closed",
+    "ProfileInUseError",
+    "ProcessSingleton",
+    "SingletonLock",
+    "Chrome failed to start",
+    "chromium browser ended before an event loop iteration",
+    "Timeout",
+    "Timed out",
+    "net::ERR_",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "connect ECONNREFUSED",
+    "Protocol error",
+) + _BIND_ERROR_HINTS
+
+
+def _pick_free_port() -> int:
+    """Grab an unused loopback TCP port for Chrome DevTools.
+
+    Bind to 127.0.0.1:0, read the kernel-assigned port, release. There is a
+    tiny TOCTOU window before Chrome rebinds — the launch retry loop catches
+    the race if it ever loses.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _clear_profile_locks(profile_dir: str) -> None:
+    """Delete Chrome SingletonLock files — a crashed Chrome leaves them and
+    the next Chrome then hangs waiting for the old instance.
+    """
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket",
+                 "lockfile", "parent.lock"):
+        path = os.path.join(profile_dir, name)
+        try:
+            if os.path.exists(path) or os.path.islink(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+
+def _looks_retryable_launch(exc: BaseException) -> bool:
+    msg = str(exc) or ""
+    return any(h in msg for h in _LAUNCH_RETRY_HINTS)
+
+
+def _chrome_launch_attempts() -> int:
+    try:
+        return max(1, int(os.environ.get("RPA_CHROME_LAUNCH_ATTEMPTS", "5")))
+    except (TypeError, ValueError):
+        return 5
+
+
+def _launch_backoff_s(attempt: int) -> float:
+    return min(10.0, 1.5 * attempt)
 
 _RPA_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _INPUT_FILES_RE = re.compile(r'\.set_input_files\(\s*["\']([^"\']+)["\']\s*\)')
@@ -676,27 +766,57 @@ def _patch_playwright_no_timeout() -> None:
 
     _orig_launch = BrowserType.launch
 
+    def _build_launch_args(base_args, port: int) -> list:
+        extra = [a for a in (base_args or [])
+                 if not str(a).startswith("--remote-debugging-port")]
+        for flag in (
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-session-crashed-bubble",
+            "--disable-features=InfiniteSessionRestore",
+        ):
+            if flag not in extra:
+                extra.append(flag)
+        extra.append(f"--remote-debugging-port={port}")
+        return extra
+
     def launch(self, *args, **kwargs):
         # Never use installed Google Chrome (channel="chrome"). That executable
         # has a process singleton: the 2nd worker waits until the 1st closes.
         # Playwright's bundled Chromium can run many windows at once.
         kwargs = dict(kwargs)
         kwargs.pop("channel", None)
-        extra = list(kwargs.get("args") or [])
-        extra.extend([
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-session-crashed-bubble",
-        ])
-        port = (os.environ.get("RPA_CHROME_DEBUG_PORT") or "").strip()
-        if port and not any(str(a).startswith("--remote-debugging-port") for a in extra):
-            extra.append(f"--remote-debugging-port={port}")
-        kwargs["args"] = extra
+        base_args = list(kwargs.get("args") or [])
         kwargs.setdefault("headless", False)
-        _log(f"Playwright Chromium launch (not installed Chrome) port={port or '-'}")
-        browser = _orig_launch(self, *args, **kwargs)
-        _watch_browser(browser)
-        return browser
+
+        attempts = _chrome_launch_attempts()
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, attempts + 1):
+            port = _pick_free_port()
+            os.environ["RPA_CHROME_DEBUG_PORT"] = str(port)
+            attempt_kwargs = dict(kwargs)
+            attempt_kwargs["args"] = _build_launch_args(base_args, port)
+            _log(
+                f"Chromium launch (attempt {attempt}/{attempts}, port={port})"
+            )
+            try:
+                browser = _orig_launch(self, *args, **attempt_kwargs)
+                _watch_browser(browser)
+                return browser
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= attempts or not _looks_retryable_launch(exc):
+                    _log(f"Chromium launch failed permanently: {exc}")
+                    raise
+                wait_s = _launch_backoff_s(attempt)
+                _log(
+                    f"Chromium launch attempt {attempt}/{attempts} failed "
+                    f"({exc}) — retrying in {wait_s:.1f}s with fresh port"
+                )
+                time.sleep(wait_s)
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("Chromium launch exhausted retries")
 
     BrowserType.launch = launch
 
@@ -706,21 +826,51 @@ def _patch_playwright_no_timeout() -> None:
         kwargs = dict(kwargs)
         kwargs.pop("channel", None)
         profile = (os.environ.get("RPA_CHROME_PROFILE") or "").strip()
+        if args:
+            # Caller's positional arg wins — align profile var for cleanup.
+            profile = str(args[0]) or profile
+        elif profile:
+            kwargs["user_data_dir"] = profile
         if profile:
             os.makedirs(profile, exist_ok=True)
-            if args:
-                args = (profile,) + tuple(args[1:])
-            else:
-                kwargs["user_data_dir"] = profile
-        _log(f"Playwright Chromium persistent profile={profile or kwargs.get('user_data_dir')}")
-        ctx = _disable(_orig_persistent(self, *args, **kwargs))
-        try:
-            browser = getattr(ctx, "browser", None)
-            if browser is not None:
-                _watch_browser(browser)
-        except Exception:
-            pass
-        return ctx
+
+        base_args = list(kwargs.get("args") or [])
+
+        attempts = _chrome_launch_attempts()
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, attempts + 1):
+            port = _pick_free_port()
+            os.environ["RPA_CHROME_DEBUG_PORT"] = str(port)
+            _clear_profile_locks(profile)
+            attempt_kwargs = dict(kwargs)
+            attempt_kwargs["args"] = _build_launch_args(base_args, port)
+            _log(
+                f"Chromium persistent launch (attempt {attempt}/{attempts}, "
+                f"port={port}, profile={profile or '-'})"
+            )
+            try:
+                ctx = _disable(_orig_persistent(self, *args, **attempt_kwargs))
+                try:
+                    browser = getattr(ctx, "browser", None)
+                    if browser is not None:
+                        _watch_browser(browser)
+                except Exception:
+                    pass
+                return ctx
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= attempts or not _looks_retryable_launch(exc):
+                    _log(f"Chromium persistent launch failed permanently: {exc}")
+                    raise
+                wait_s = _launch_backoff_s(attempt)
+                _log(
+                    f"Chromium persistent attempt {attempt}/{attempts} failed "
+                    f"({exc}) — retrying in {wait_s:.1f}s with fresh port"
+                )
+                time.sleep(wait_s)
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("Chromium persistent launch exhausted retries")
 
     BrowserType.launch_persistent_context = launch_persistent_context
     _PLAYWRIGHT_PATCHED = True
@@ -957,7 +1107,14 @@ def run_recorded_script(
             "(or record traffic_raw for BI workbook clones)."
         )
 
-    os.environ.setdefault("RPA_CHROME_DEBUG_PORT", "9329")
+    # Do NOT hardcode 9329 — parallel workers would all collide. The launch
+    # wrapper picks a fresh free port on every attempt; we just clear any env
+    # value inherited from a dead sibling worker so it does not get reused.
+    os.environ.pop("RPA_CHROME_DEBUG_PORT", None)
+
+    profile = (os.environ.get("RPA_CHROME_PROFILE") or "").strip()
+    if profile:
+        _clear_profile_locks(profile)
 
     _log(f"Starting script: {rpa_id}" + (f" → {script_id}.py" if script_id != rpa_id else ""))
     if upload_dir:
@@ -1094,20 +1251,49 @@ def run_recorded_script(
 
     _log("Launching browser...")
     code = compile(source, f"<rpa:{rpa_id}>", "exec")
-    try:
-        exec(code, run_globals)
-    except Exception as exc:
-        import traceback
 
-        # region agent log
-        debug_log(
-            "H5",
-            "codegen.py:run_recorded_script:error",
-            "script exec failed",
-            {"rpa_id": rpa_id, "error": str(exc), "trace": traceback.format_exc()[-600:]},
-        )
-        # endregion
-        raise
+    script_attempts = max(1, int(os.environ.get("RPA_SCRIPT_RETRY_ATTEMPTS", "3") or 3))
+    last_exc: Optional[BaseException] = None
+    for script_attempt in range(1, script_attempts + 1):
+        attempt_globals = dict(run_globals)
+        if script_attempt > 1:
+            if profile:
+                _clear_profile_locks(profile)
+            _log(
+                f"Retrying script (attempt {script_attempt}/{script_attempts})"
+                f" — fresh browser launch will pick new port"
+            )
+        try:
+            exec(code, attempt_globals)
+            last_exc = None
+            break
+        except Exception as exc:
+            import traceback
+
+            last_exc = exc
+            # region agent log
+            debug_log(
+                "H5",
+                "codegen.py:run_recorded_script:error",
+                "script exec failed",
+                {
+                    "rpa_id": rpa_id,
+                    "attempt": script_attempt,
+                    "error": str(exc),
+                    "trace": traceback.format_exc()[-600:],
+                },
+            )
+            # endregion
+            if script_attempt >= script_attempts or not _looks_retryable_launch(exc):
+                raise
+            wait_s = _launch_backoff_s(script_attempt) * 2
+            _log(
+                f"Script attempt {script_attempt}/{script_attempts} hit transient error "
+                f"({exc}) — retrying in {wait_s:.1f}s"
+            )
+            time.sleep(wait_s)
+    if last_exc:
+        raise last_exc
     # region agent log
     debug_log("H5", "codegen.py:run_recorded_script", "exec finished", {"rpa_id": rpa_id})
     # endregion

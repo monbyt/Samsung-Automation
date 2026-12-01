@@ -48,10 +48,22 @@ _LEASE_STATUSES = ("claimed", "running")
 
 
 def _lease_minutes() -> int:
+    """How long a worker may hold a work item before another can reclaim it.
+
+    Keep this independent from RPA_STUCK_MINUTES (which drives hang-alert
+    emails); a short lease here lets a crashed/hung worker be re-tried by
+    the queue long before a 60-minute hang alert would fire.
+    """
     try:
-        return max(5, int(getattr(config, "RPA_STUCK_MINUTES", 60) or 60))
+        raw = (os.environ.get("RPA_WORK_LEASE_MINUTES") or "").strip()
+        if raw:
+            return max(5, int(raw))
     except (TypeError, ValueError):
-        return 60
+        pass
+    try:
+        return max(5, int(getattr(config, "RPA_WORK_LEASE_MINUTES", 20) or 20))
+    except (TypeError, ValueError):
+        return 20
 
 
 _work_queue_ready = False
@@ -406,6 +418,42 @@ def attach_pipeline_run(work_id: str, pipeline_run_id: str) -> None:
             .where(rpa_work_items.c.work_id == work_id)
             .values(pipeline_run_id=pipeline_run_id)
         )
+
+
+def requeue_for_retry(
+    work_id: str,
+    *,
+    attempt: int,
+    reason: str = "",
+) -> Optional[dict]:
+    """Flip a failed/running work item back to 'queued' so a new worker picks it up.
+
+    The parent runner calls this after it decides the last subprocess failed
+    with a transient error (Chrome bind, crash before CDP ready, ...). We
+    bump the attempt counter so the dashboard shows how many tries it took
+    and a future "give up" cap can be enforced here without new columns.
+    """
+    if not work_id:
+        return None
+    _ensure()
+    now = datetime.now()
+    with engine.begin() as conn:
+        conn.execute(
+            rpa_work_items.update()
+            .where(rpa_work_items.c.work_id == work_id)
+            .values(
+                status="queued",
+                attempt=max(1, int(attempt or 1)),
+                claimed_at=None,
+                lease_until=None,
+                started_at=None,
+                finished_at=None,
+                worker_pid=None,
+                message=f"Retry attempt {attempt} — {reason or 'transient failure'}"[:2000],
+                error=None,
+            )
+        )
+    return get_work(work_id)
 
 
 def reclaim_stale_work(now: Optional[datetime] = None) -> int:

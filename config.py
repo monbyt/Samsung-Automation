@@ -123,6 +123,16 @@ RPA_PARALLEL_WORKERS = int(os.environ.get("RPA_PARALLEL_WORKERS", "4"))
 # Email a screenshot + logs if a Live session is still running after this many minutes.
 # Override in Settings → Stuck-session alerts (or env RPA_STUCK_MINUTES).
 RPA_STUCK_MINUTES = int(os.environ.get("RPA_STUCK_MINUTES", "60"))
+
+# How long a work item may be "running" before another worker can reclaim it.
+# Short enough that a crashed Chrome does not freeze its RPA for an hour.
+RPA_WORK_LEASE_MINUTES = int(os.environ.get("RPA_WORK_LEASE_MINUTES", "20"))
+
+# How many times a worker subprocess may be re-spawned on transient Chrome
+# failures (bind errors, SingletonLock, early crash). Each retry picks a new
+# port + profile. The Chrome launch itself also retries inside the child.
+RPA_WORKER_MAX_ATTEMPTS = int(os.environ.get("RPA_WORKER_MAX_ATTEMPTS", "3"))
+
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 MAIL_CDP_PORT = 9222
 

@@ -50,10 +50,18 @@ def main() -> int:
         print(f"[RPA worker] Chrome profile: {profile}", flush=True)
     port = payload.get("chrome_port")
     if port:
+        # Hint only — codegen's launch wrapper picks a fresh free port on
+        # every Chrome launch attempt. We clear stale env from the parent
+        # so a reused port cannot leak across retries.
         os.environ["RPA_CHROME_DEBUG_PORT"] = str(port)
-        print(f"[RPA worker] debug port: {port}", flush=True)
+        print(f"[RPA worker] debug port hint: {port}", flush=True)
+    else:
+        os.environ.pop("RPA_CHROME_DEBUG_PORT", None)
+    attempt = payload.get("attempt") or 1
+    max_attempts = payload.get("max_attempts") or 1
     print(
-        f"[RPA worker] pid={os.getpid()} file={os.path.basename(payload.get('upload_file') or '')}",
+        f"[RPA worker] pid={os.getpid()} attempt={attempt}/{max_attempts} "
+        f"file={os.path.basename(payload.get('upload_file') or '')}",
         flush=True,
     )
 

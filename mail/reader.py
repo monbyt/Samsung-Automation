@@ -782,6 +782,8 @@ def run_mail_check(filters=None, on_download=None):
             args=[
                 "--disable-popup-blocking",
                 "--no-first-run",
+                "--allow-running-insecure-content",
+                "--disable-features=MixedContentAutoupgrade,AutoupgradeMixedContent",
                 f"--remote-debugging-port={mail_port}",
             ],
         )

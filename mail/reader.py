@@ -779,14 +779,22 @@ def run_mail_check(filters=None, on_download=None):
             channel="chrome",
             headless=config.HEADLESS,
             accept_downloads=True,
+            ignore_default_args=["--enable-automation"],
             args=[
                 "--disable-popup-blocking",
                 "--no-first-run",
                 "--allow-running-insecure-content",
                 "--disable-features=MixedContentAutoupgrade,AutoupgradeMixedContent",
+                "--disable-blink-features=AutomationControlled",
                 f"--remote-debugging-port={mail_port}",
             ],
         )
+        try:
+            context.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+            )
+        except Exception:
+            pass
         page = context.pages[0] if context.pages else context.new_page()
         _open_mail(page)
 

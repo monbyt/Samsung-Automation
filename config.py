@@ -37,10 +37,8 @@ DOWNLOAD_DIR = os.path.join(DESKTOP_DIR, "Order-Extract")
 # Chrome profile that stays logged into W1 (created on first run)
 PROFILE_DIR = os.path.join(BASE_DIR, "chrome-profile")
 
-W1_URL = "http://w1.samsung.net"
-# Hit the bare host so a valid cookie rides straight into the W1 shell.
-# Going to /loginapp/login forces a re-auth every run, which trips the
-# Samsung single-session collision against Teams' Windows SSO token.
+W1_URL = "http://w1.samsung.net/portalapp/home"
+# Try the portal home page.
 
 # Set True to hide the browser window on scheduled W1 runs.
 HEADLESS = False

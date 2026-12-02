@@ -37,9 +37,9 @@ DOWNLOAD_DIR = os.path.join(DESKTOP_DIR, "Order-Extract")
 # Chrome profile that stays logged into W1 (created on first run)
 PROFILE_DIR = os.path.join(BASE_DIR, "chrome-profile")
 
-W1_URL = "http://w1.samsung.net"
-# Prefer the bare host. /portalapp/home can force a re-auth and show
-# "User session expired" / abnormal-logout when chrome-profile cookies are stale.
+W1_URL = "http://w1.samsung.net/loginapp/login"
+# Go straight to the Knox login page so the auto-fill always finds the
+# form on a fresh profile; a valid cookie just redirects into the shell.
 
 # Set True to hide the browser window on scheduled W1 runs.
 HEADLESS = False

@@ -168,17 +168,25 @@ def _recover_expired_session(page) -> None:
 
 
 def _on_broken_w1_login(page) -> bool:
+    # W1_URL now points directly at /loginapp/login, so landing there is
+    # expected, not broken. Only abnormal-logout means the portal bounced us.
     url = (page.url or "").lower()
-    return "abnormal-logout" in url or "loginapp" in url
+    return "abnormal-logout" in url
 
 
 def _w1_shell_visible(page) -> bool:
-    """Mail button (already in) or the real SSO form (User Account)."""
+    """Mail button (already in) or any known login form (W1 SSO or Knox)."""
     if _mail_button_visible(page):
         return True
     try:
         user = page.get_by_role("textbox", name="User Account")
         if user.count() > 0 and user.first.is_visible():
+            return True
+    except Exception:
+        pass
+    try:
+        knox = page.get_by_role("textbox", name="ID input")
+        if knox.count() > 0 and knox.first.is_visible():
             return True
     except Exception:
         pass

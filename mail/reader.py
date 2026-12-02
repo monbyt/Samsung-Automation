@@ -101,9 +101,18 @@ def _mail_button_visible(page) -> bool:
 
 
 def _maybe_sso_login(page):
-    """If W1 shows a login form, fill W1 credentials from Settings (not NERP)."""
+    """If W1 shows a login form, fill W1 credentials from Settings (not NERP).
+
+    Two login forms exist in the wild:
+      - W1 SSO form: textboxes named "User Account" / "Password".
+      - Knox portal form: textboxes named "ID input" / "PW input" (the
+        placeholders — the inputs have no label).
+    Try each in turn so the auto-fill works on either.
+    """
     try:
         user_box = page.get_by_role("textbox", name="User Account")
+        if user_box.count() == 0:
+            user_box = page.get_by_role("textbox", name="ID input")
         if user_box.count() == 0:
             return False
         from mail.settings_db import get_w1_password, get_w1_username
@@ -119,6 +128,10 @@ def _maybe_sso_login(page):
         user_box.first.click(timeout=3_000)
         user_box.first.fill(username)
         pw = page.get_by_role("textbox", name="Password")
+        if pw.count() == 0:
+            pw = page.get_by_role("textbox", name="PW input")
+        if pw.count() == 0:
+            pw = page.locator('#password, input[type="password"]')
         pw.first.click(timeout=3_000)
         pw.first.fill(password)
         pw.first.press("Enter")

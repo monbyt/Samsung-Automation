@@ -168,10 +168,10 @@ def _recover_expired_session(page) -> None:
 
 
 def _on_broken_w1_login(page) -> bool:
-    # W1_URL now points directly at /loginapp/login, so landing there is
-    # expected, not broken. Only abnormal-logout means the portal bounced us.
+    # Bounced to loginapp or abnormal-logout from the bare host means the
+    # session died — the recovery path must re-auth, not treat it as the shell.
     url = (page.url or "").lower()
-    return "abnormal-logout" in url
+    return "abnormal-logout" in url or "loginapp" in url
 
 
 def _w1_shell_visible(page) -> bool:

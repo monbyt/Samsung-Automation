@@ -137,6 +137,15 @@ RPA_WORKER_MAX_ATTEMPTS = int(os.environ.get("RPA_WORKER_MAX_ATTEMPTS", "3"))
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 MAIL_CDP_PORT = 9222
 
+# Optional: if set, mail jobs attach to an already-running Chrome at this
+# CDP endpoint instead of launching their own, so they share the user's
+# Samsung SSO session (no single-session collision with Teams/Windows SSO).
+# Launch that Chrome once with:
+#   chrome.exe --remote-debugging-port=9333
+# then set MAIL_CDP_ATTACH_URL=http://localhost:9333 in .env.
+# Empty = disabled, fall back to launching our own Chrome.
+MAIL_CDP_ATTACH_URL = os.environ.get("MAIL_CDP_ATTACH_URL", "")
+
 # ── Database ───────────────────────────────────────────────────
 # SQLite by default (WAL mode enabled for concurrent dashboard reads).
 # For heavy LAN querying, switch to MySQL on a small server:

@@ -794,29 +794,7 @@ def run_mail_check(filters=None, on_download=None):
     processed_subjects = set()
 
     with sync_playwright() as pw:
-        mail_port = int(getattr(config, "MAIL_CDP_PORT", 9222) or 9222)
-        context = pw.chromium.launch_persistent_context(
-            config.PROFILE_DIR,
-            channel="chrome",
-            headless=config.HEADLESS,
-            accept_downloads=True,
-            ignore_default_args=["--enable-automation"],
-            args=[
-                "--disable-popup-blocking",
-                "--no-first-run",
-                "--allow-running-insecure-content",
-                "--disable-features=MixedContentAutoupgrade,AutoupgradeMixedContent",
-                "--disable-blink-features=AutomationControlled",
-                f"--remote-debugging-port={mail_port}",
-            ],
-        )
-        try:
-            context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
-        except Exception:
-            pass
-        page = context.pages[0] if context.pages else context.new_page()
+        page, cleanup = _open_mail_browser(pw)
         _open_mail(page)
 
         for i, mail_filter in enumerate(filters):
@@ -833,9 +811,76 @@ def run_mail_check(filters=None, on_download=None):
                 print(f"ERROR {msg}")
                 summary["errors"].append(msg)
 
-        context.close()
+        cleanup()
 
     return summary
+
+
+def _open_mail_browser(pw):
+    """Return (page, cleanup).
+
+    If MAIL_CDP_ATTACH_URL is set and reachable, attach to the user's
+    already-running Chrome and open a fresh tab there — same browser,
+    same Samsung SSO session as the rest of the user's apps, so no
+    single-session collision with Teams/Windows SSO. Fall back to
+    launching our own Chrome if the attach fails.
+    """
+    attach_url = (getattr(config, "MAIL_CDP_ATTACH_URL", "") or "").strip()
+    if attach_url:
+        try:
+            browser = pw.chromium.connect_over_cdp(attach_url)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.new_page()
+            print(f"  Attached to existing Chrome at {attach_url}")
+
+            def cleanup():
+                try:
+                    page.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()  # disconnects CDP, user's Chrome keeps running
+                except Exception:
+                    pass
+
+            return page, cleanup
+        except Exception as e:
+            print(
+                f"  CDP attach to {attach_url} failed ({e}); "
+                f"launching own Chrome instead"
+            )
+
+    mail_port = int(getattr(config, "MAIL_CDP_PORT", 9222) or 9222)
+    context = pw.chromium.launch_persistent_context(
+        config.PROFILE_DIR,
+        channel="chrome",
+        headless=config.HEADLESS,
+        accept_downloads=True,
+        ignore_default_args=["--enable-automation"],
+        args=[
+            "--disable-popup-blocking",
+            "--no-first-run",
+            "--allow-running-insecure-content",
+            "--disable-features=MixedContentAutoupgrade,AutoupgradeMixedContent",
+            "--disable-blink-features=AutomationControlled",
+            f"--remote-debugging-port={mail_port}",
+        ],
+    )
+    try:
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+    except Exception:
+        pass
+    page = context.pages[0] if context.pages else context.new_page()
+
+    def cleanup():
+        try:
+            context.close()
+        except Exception:
+            pass
+
+    return page, cleanup
 
 
 def download_latest():

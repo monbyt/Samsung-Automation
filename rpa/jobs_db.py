@@ -419,7 +419,6 @@ def _sync_bi_view_jobs(jobs: tuple) -> None:
                     name=name,
                     start_url=url,
                     tool="codegen",
-                    enabled=1,
                     description=(
                         "Same BI Crosstab CSV flow as traffic_raw (reuses that script). "
                         "Tableau login + MFA from Settings."

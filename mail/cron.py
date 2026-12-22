@@ -17,7 +17,13 @@ from datetime import datetime
 import config
 from db import record_monitor_run, init_db
 from mail.jobs_db import get_due_jobs, get_job, job_as_filter, mark_job_finished, seed_from_config
-from mail.reader import run_mail_check
+
+# POP3 path dodges the W1 web portal and the Samsung single-session kick.
+# Flip USE_POP3_MAIL=1 in .env to route scheduled mail jobs through it.
+if (os.environ.get("USE_POP3_MAIL", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+    from mail.pop3_reader import run_mail_check
+else:
+    from mail.reader import run_mail_check
 from parse_to_db import ingest_download
 from win_awake import (
     clear_profile_locks,

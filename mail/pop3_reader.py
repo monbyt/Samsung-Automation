@@ -267,12 +267,16 @@ def run_mail_check(filters=None, on_download=None):
 
     - On the first run, every UID in the mailbox is marked as seen so we do
       not re-ingest the backlog.
-    - On later runs, only new UIDs are fetched; each message is dispatched to
-      every enabled filter whose subject pattern matches.
+    - On later runs, only new UIDs are fetched. Every enabled mail job gets
+      a chance to match each new message, even when the scheduler fires a
+      single job — otherwise one job's tick would mark a UID as seen before
+      the others have looked at it.
     """
-    if filters is None:
-        from mail.jobs_db import list_jobs, job_as_filter
-        filters = [job_as_filter(j) for j in list_jobs() if j["enabled"]]
+    from mail.jobs_db import job_as_filter, list_jobs
+
+    requested_ids = {f["id"] for f in filters} if filters else set()
+    all_enabled = [job_as_filter(j) for j in list_jobs() if j["enabled"]]
+    filters = all_enabled
 
     summary = {
         "checked_at": datetime.now(),
@@ -335,6 +339,14 @@ def run_mail_check(filters=None, on_download=None):
         except Exception:
             pass
 
+    # When the scheduler asked for a specific job, scope the summary to its
+    # downloads so its status line is accurate. Other matching jobs still had
+    # their on_download fired, so they ingest fine.
+    if requested_ids:
+        summary["downloads"] = [
+            item for item in summary["downloads"]
+            if item.get("filter_id") in requested_ids
+        ]
     return summary
 
 

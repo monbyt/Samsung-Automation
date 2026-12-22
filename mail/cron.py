@@ -18,12 +18,29 @@ import config
 from db import record_monitor_run, init_db
 from mail.jobs_db import get_due_jobs, get_job, job_as_filter, mark_job_finished, seed_from_config
 
-# POP3 path dodges the W1 web portal and the Samsung single-session kick.
-# Flip USE_POP3_MAIL=1 in .env to route scheduled mail jobs through it.
-if (os.environ.get("USE_POP3_MAIL", "") or "").strip().lower() in ("1", "true", "yes", "on"):
-    from mail.pop3_reader import run_mail_check
-else:
-    from mail.reader import run_mail_check
+
+def run_mail_check(filters=None, on_download=None):
+    """Pick the mail backend at call time based on Settings → POP3 toggle.
+
+    POP3 dodges the W1 web portal and its single-session kick. The toggle
+    lives in the DB so turning it on/off is one dashboard click; the env
+    var USE_POP3_MAIL is still honored as a fallback for headless setups.
+    """
+    use_pop3 = False
+    try:
+        from mail.settings_db import get_setting
+        flag = (get_setting("pop3_enabled", "") or "").strip().lower()
+        use_pop3 = flag in ("1", "true", "yes", "on")
+    except Exception:
+        use_pop3 = False
+    if not use_pop3:
+        env_flag = (os.environ.get("USE_POP3_MAIL", "") or "").strip().lower()
+        use_pop3 = env_flag in ("1", "true", "yes", "on")
+    if use_pop3:
+        from mail.pop3_reader import run_mail_check as _runner
+    else:
+        from mail.reader import run_mail_check as _runner
+    return _runner(filters=filters, on_download=on_download)
 from parse_to_db import ingest_download
 from win_awake import (
     clear_profile_locks,

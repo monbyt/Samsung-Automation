@@ -194,6 +194,16 @@ def settings_page():
                 set_setting("digest_emails", form.get("digest_emails", ""))
                 set_setting("digest_skip_empty", "1" if form.get("digest_skip_empty") else "0")
                 msg = "Order Creation digest settings saved."
+            elif section == "pop3":
+                set_setting("pop3_enabled", "1" if form.get("pop3_enabled") else "0")
+                set_setting("pop3_host", (form.get("pop3_host", "") or "").strip())
+                set_setting("pop3_port", (form.get("pop3_port", "") or "").strip())
+                set_setting("pop3_username", (form.get("pop3_username", "") or "").strip())
+                pop3_pw = (form.get("pop3_password", "") or "").strip()
+                if pop3_pw:
+                    set_setting("pop3_password", pop3_pw)
+                state = "ON" if form.get("pop3_enabled") else "OFF"
+                msg = f"POP3 mail settings saved (POP3 is {state})."
             elif section == "digest_test":
                 from mail.oc_digest import send_digest
                 to = send_digest(force=True)
@@ -269,6 +279,11 @@ def settings_page():
     has_w1_pw = bool(get_setting("w1_password", ""))
     tableau_user = get_setting("tableau_username", "") or sso_user
     has_tableau_pw = bool(get_setting("tableau_password", ""))
+    pop3_enabled = (get_setting("pop3_enabled", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    pop3_host = get_setting("pop3_host", "") or "pop3.w1.samsung.net"
+    pop3_port = get_setting("pop3_port", "") or "995"
+    pop3_user = get_setting("pop3_username", "")
+    has_pop3_pw = bool(get_setting("pop3_password", ""))
 
     body = f"""
     <h1>Settings</h1>
@@ -291,6 +306,47 @@ def settings_page():
         </div>
         <p class="muted" style="margin:8px 0 14px">Current URL: <code>{nerp_url}</code></p>
         <button type="submit" class="btn-run">Save NERP environment</button>
+      </form>
+    </div>
+    <div class="panel">
+      <h2>POP3 mail (recommended)</h2>
+      <p class="muted" style="margin-bottom:14px;line-height:1.5">
+        Pulls mail directly over POP3S — no browser, no W1 login page, no Knox
+        single-session kick. When ON, scheduled mail jobs skip Chrome entirely
+        and download attachments through this connection instead. Leave the
+        username blank to reuse your W1 mail login credentials below.
+      </p>
+      <form method="post">
+        <input type="hidden" name="section" value="pop3">
+        <div class="form-row">
+          <label><input type="checkbox" name="pop3_enabled" {"checked" if pop3_enabled else ""}>
+            Use POP3 for mail jobs (ignores W1 Chrome flow)</label>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="pop3_host">Server</label>
+            <input type="text" id="pop3_host" name="pop3_host" value="{pop3_host}">
+          </div>
+          <div class="form-row">
+            <label for="pop3_port">Port</label>
+            <input type="number" id="pop3_port" name="pop3_port" value="{pop3_port}" min="1" max="65535">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="pop3_username">Username override (optional)</label>
+            <input type="text" id="pop3_username" name="pop3_username"
+                   value="{pop3_user}" placeholder="leave blank to use W1 username"
+                   autocomplete="username">
+          </div>
+          <div class="form-row">
+            <label for="pop3_password">Password {"(saved ✓)" if has_pop3_pw else "(blank = use W1 password)"}</label>
+            <input type="password" id="pop3_password" name="pop3_password"
+                   value="" placeholder="{'••••••••' if has_pop3_pw else 'optional — overrides W1 password'}"
+                   autocomplete="new-password">
+          </div>
+        </div>
+        <button type="submit" class="btn-run">Save POP3 settings</button>
       </form>
     </div>
     <div class="panel">

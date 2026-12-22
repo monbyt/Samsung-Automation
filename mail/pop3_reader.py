@@ -90,9 +90,19 @@ def _save_state(state: dict) -> None:
 
 
 def _credentials() -> tuple[str, str]:
-    """POP3 creds: env first, settings DB fallback (same W1 login the user set)."""
-    user = (os.environ.get("POP3_USER") or "").strip()
-    password = (os.environ.get("POP3_PASSWORD") or "").strip()
+    """POP3 creds: Settings override → env → W1 login fallback."""
+    user = ""
+    password = ""
+    try:
+        from mail.settings_db import get_setting
+        user = (get_setting("pop3_username", "") or "").strip()
+        password = (get_setting("pop3_password", "") or "").strip()
+    except Exception:
+        pass
+    if not user:
+        user = (os.environ.get("POP3_USER") or "").strip()
+    if not password:
+        password = (os.environ.get("POP3_PASSWORD") or "").strip()
     if user and password:
         return user, password
     try:
@@ -104,9 +114,26 @@ def _credentials() -> tuple[str, str]:
     return user, password
 
 
+def _host_and_port() -> tuple[str, int]:
+    """POP3 host/port: Settings override → env → default."""
+    host = ""
+    port_str = ""
+    try:
+        from mail.settings_db import get_setting
+        host = (get_setting("pop3_host", "") or "").strip()
+        port_str = (get_setting("pop3_port", "") or "").strip()
+    except Exception:
+        pass
+    host = host or os.environ.get("POP3_HOST", _DEFAULT_HOST)
+    try:
+        port = int(port_str or os.environ.get("POP3_PORT", str(_DEFAULT_PORT)))
+    except ValueError:
+        port = _DEFAULT_PORT
+    return host, port
+
+
 def _connect() -> poplib.POP3_SSL:
-    host = os.environ.get("POP3_HOST", _DEFAULT_HOST)
-    port = int(os.environ.get("POP3_PORT", str(_DEFAULT_PORT)))
+    host, port = _host_and_port()
     user, password = _credentials()
     if not user or not password:
         raise RuntimeError(

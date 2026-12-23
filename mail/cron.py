@@ -1,11 +1,19 @@
 """
 Cron scheduler for mail jobs — runs only when due, never on startup.
 """
+import functools
 import os
 import sys
 import threading
 import time
 import traceback
+
+# Unbuffered prints so dashboard-launched scheduler logs stream live on Windows.
+print = functools.partial(print, flush=True)  # noqa: A001
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except (AttributeError, OSError):
+    pass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

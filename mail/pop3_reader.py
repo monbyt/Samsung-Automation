@@ -16,13 +16,23 @@ UID in the mailbox as seen so the inbox backlog is not re-downloaded.
 from __future__ import annotations
 
 import email
+import functools
 import json
 import os
 import poplib
 import re
 import ssl
+import sys
 import time
 from datetime import datetime
+
+# Flush every print — Windows stdout buffers hard when not attached to a tty,
+# so without this the scheduler looks hung between ticks.
+print = functools.partial(print, flush=True)  # noqa: A001 — intentional shadow
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except (AttributeError, OSError):
+    pass
 from email import policy
 from email.header import decode_header, make_header
 from email.message import Message

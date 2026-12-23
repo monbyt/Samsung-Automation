@@ -52,8 +52,8 @@ SCHEDULER_TICK_SECONDS = 60
 
 # Clock grid for mail cron (minutes). Jobs snap to this grid (:00, :05, :10…)
 # and are staggered so they don't overlap — e.g. 12:00, 12:15, 12:30, 12:45.
-SCHEDULER_SLOT_MINUTES = 5
-SCHEDULER_MIN_INTERVAL_MINUTES = 5
+SCHEDULER_SLOT_MINUTES = 1
+SCHEDULER_MIN_INTERVAL_MINUTES = 1
 
 # Default interval when seeding jobs from MAIL_FILTERS below (minutes).
 DEFAULT_JOB_INTERVAL_MINUTES = 120

@@ -632,7 +632,14 @@ def jobs_list():
       <td>{{ j.target_table }}</td>
       <td><span class="pill">{{ j.download_folder or '—' }}</span></td>
       <td>{% if rpa_map.get(j.job_id) %}{% for n in rpa_map[j.job_id] %}<span class="pill">{{ n }}</span> {% endfor %}{% else %}<span class="muted">—</span>{% endif %}</td>
-      <td>{{ j.interval_minutes }}m<br><span class="muted">{{ j.slot_label }}</span></td>
+      <td>
+        <form method="post" action="/jobs/{{ j.job_id }}/interval" style="display:flex;gap:4px;align-items:center;margin:0">
+          <input type="number" name="interval_minutes" value="{{ j.interval_minutes }}" min="1" step="1"
+            style="width:60px;padding:4px 6px;font-size:12px" title="Minutes between POP3 checks">
+          <button type="submit" class="btn-sm" title="Save interval">m</button>
+        </form>
+        <span class="muted">{{ j.slot_label }}</span>
+      </td>
       <td>{% if j.next_run %}{{ j.next_run.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</td>
       <td>{% if j.last_run %}{{ j.last_run.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</td>
       <td>
@@ -770,8 +777,8 @@ def jobs_new():
         placeholder="e.g. Product-Extract  or  C:/Users/you/Documents/Reports"></div>
     <p class="muted">Folder name → saves to Desktop/&lt;folder&gt;. Full Windows path → saves there directly (e.g. C:/Users/you/Documents/Reports).</p>
     <div class="form-row"><label>Check every (minutes)</label>
-      <input type="number" name="interval_minutes" value="{{ form.interval_minutes }}" min="5" step="5" required></div>
-    <p class="muted">Snaps to the clock on a 5-minute grid (5, 10, 15, 30…). Stagger jobs with different clock slots.</p>
+      <input type="number" name="interval_minutes" value="{{ form.interval_minutes }}" min="1" step="1" required></div>
+    <p class="muted">Snaps to the clock grid (1, 2, 5, 10, 15…). Scheduler ticks once a minute, so 1 is the practical floor. Stagger jobs with different clock slots.</p>
     <div class="form-row"><label>Clock slot</label>
       <select name="schedule_offset_minutes">
         {% for off, label in slots %}
@@ -909,8 +916,8 @@ def jobs_edit(job_id):
         placeholder="e.g. Product-Extract  or  C:/Users/you/Documents/Reports"></div>
     <p class="muted">Folder name → saves to Desktop/&lt;folder&gt;. Full Windows path → saves there directly.</p>
     <div class="form-row"><label>Every (minutes)</label>
-      <input type="number" name="interval_minutes" value="{{ job.interval_minutes }}" min="5" step="5" required></div>
-    <p class="muted">Snaps to the clock on a 5-minute grid (5, 10, 15, 30…). Stagger jobs with different clock slots.</p>
+      <input type="number" name="interval_minutes" value="{{ job.interval_minutes }}" min="1" step="1" required></div>
+    <p class="muted">Snaps to the clock grid (1, 2, 5, 10, 15…). Scheduler ticks once a minute, so 1 is the practical floor. Stagger jobs with different clock slots.</p>
     <div class="form-row"><label>Clock slot</label>
       <select name="schedule_offset_minutes">
         {% for off, label in slots %}
@@ -953,6 +960,20 @@ def jobs_run(job_id):
         return redirect(url_for("jobs_list", err="Job not found"))
     threading.Thread(target=_bg, daemon=True, name=f"run-{job_id}").start()
     return redirect(url_for("jobs_list", started=job_id))
+
+
+@app.route("/jobs/<job_id>/interval", methods=["POST"])
+def jobs_set_interval(job_id):
+    if not get_job(job_id):
+        return redirect(url_for("jobs_list", err="Job not found"))
+    try:
+        minutes = int(request.form.get("interval_minutes", "").strip() or 0)
+    except ValueError:
+        return redirect(url_for("jobs_list", err="Interval must be a whole number of minutes"))
+    if minutes < 1:
+        return redirect(url_for("jobs_list", err="Interval must be at least 1 minute"))
+    update_job(job_id, interval_minutes=minutes)
+    return redirect(url_for("jobs_list", msg=f"Job '{job_id}' now checks every {minutes}m"))
 
 
 @app.route("/jobs/<job_id>/toggle", methods=["POST"])

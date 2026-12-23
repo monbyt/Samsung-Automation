@@ -100,6 +100,18 @@ tr:hover td { background: #1b2130; }
 .scroll { overflow-x: auto; }
 .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px;
   background: #232a38; color: #b7c0d0; }
+.pill-monitor { background: rgba(138,180,255,.15); color: #8ab4ff;
+  box-shadow: inset 0 0 0 1px rgba(138,180,255,.35); }
+.pill-monitor::before { content: ""; display: inline-block; width: 6px; height: 6px;
+  margin-right: 6px; vertical-align: middle; border-radius: 50%; background: #8ab4ff;
+  animation: pulse-badge 1.6s ease-in-out infinite; }
+.pill-run { background: rgba(78,201,138,.15); color: #4ec98a;
+  box-shadow: inset 0 0 0 1px rgba(78,201,138,.35);
+  animation: pulse-badge 1.6s ease-in-out infinite; }
+.pill-paused { background: #2a2f3c; color: #8a94a6;
+  box-shadow: inset 0 0 0 1px #3a4458; }
+.pill-err { background: rgba(239,106,106,.15); color: #ef6a6a;
+  box-shadow: inset 0 0 0 1px rgba(239,106,106,.35); }
 textarea { width: 100%; min-height: 100px; background: #0d1017; color: #e6e9ef;
   border: 1px solid #232a38; border-radius: 8px; padding: 12px; font-family: monospace; }
 button, select, input[type=text], input[type=number] { background: #232a38; color: #e6e9ef; border: 1px solid #3a4458;
@@ -589,6 +601,17 @@ def jobs_list():
     )
     runs = runs_df.to_dict("records") if not runs_df.empty else []
 
+    # Mail jobs currently in flight (used to show "Running" vs "Monitoring").
+    try:
+        from pipeline_progress import get_active_runs
+        active_mail_jobs = {
+            (r.get("ref_id") or "")
+            for r in get_active_runs()
+            if r.get("kind") == "mail" and r.get("ref_id")
+        }
+    except Exception:
+        active_mail_jobs = set()
+
     body = """
   <h1>Mail Jobs</h1>
   <div class="sub">Cron jobs snap to a 5-minute clock grid and are staggered so they don’t overlap — e.g. 12:00, 12:15, 12:30, 12:45. Scheduler checks every {{ tick }}s. W1 login / expired session recovery uses <a href="/settings">Settings → W1 mail login</a> (not editable on this page).</div>
@@ -612,7 +635,18 @@ def jobs_list():
       <td>{{ j.interval_minutes }}m<br><span class="muted">{{ j.slot_label }}</span></td>
       <td>{% if j.next_run %}{{ j.next_run.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</td>
       <td>{% if j.last_run %}{{ j.last_run.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</td>
-      <td class="{{ 'ok' if j.last_status=='ok' else 'err' if j.last_status else '' }}">{{ j.last_status or '—' }}</td>
+      <td>
+        {% set tip = 'Last: ' + (j.last_status or 'never run') + (' — ' + j.last_run.strftime('%Y-%m-%d %H:%M') if j.last_run else '') %}
+        {% if j.job_id in active_mail_jobs %}
+          <span class="pill pill-run" title="{{ tip }}">Running</span>
+        {% elif not j.enabled %}
+          <span class="pill pill-paused" title="{{ tip }}">Paused</span>
+        {% elif j.last_status == 'error' or j.last_status == 'err' %}
+          <span class="pill pill-err" title="{{ tip }}">Error · Monitoring</span>
+        {% else %}
+          <span class="pill pill-monitor" title="{{ tip }}">Monitoring</span>
+        {% endif %}
+      </td>
       <td style="white-space:nowrap">
         <form method="post" action="/jobs/{{ j.job_id }}/run" style="display:inline"><button class="btn-sm btn-run">Run now</button></form>
         <a href="/jobs/{{ j.job_id }}/edit"><button type="button" class="btn-sm">Edit</button></a>
@@ -649,6 +683,7 @@ def jobs_list():
 """
     return _layout(
         "Mail Jobs", "jobs", body, jobs=jobs, runs=runs, rpa_map=rpa_map,
+        active_mail_jobs=active_mail_jobs,
         tick=config.SCHEDULER_TICK_SECONDS, msg=msg, err=err, meta_refresh=0,
     )
 

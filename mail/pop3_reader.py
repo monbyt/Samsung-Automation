@@ -21,6 +21,7 @@ import os
 import poplib
 import re
 import ssl
+import time
 from datetime import datetime
 from email import policy
 from email.header import decode_header, make_header
@@ -73,20 +74,46 @@ def _load_state() -> dict:
 
 
 def _save_state(state: dict) -> None:
+    """Atomic state write with a Windows-safe retry.
+
+    Windows Defender and OneDrive briefly open freshly-written files, which
+    makes os.replace fail with PermissionError. We use a per-pid tmp name so
+    parallel writes never collide, and retry the swap a few times before
+    giving up. A failed save is logged but never raised — the next tick will
+    try again, and losing a save at worst re-processes one email.
+    """
     _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _STATE_PATH.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(
-            {
-                "updated": datetime.now().isoformat(timespec="seconds"),
-                "initialized": state.get("initialized", False),
-                "done_uids": sorted(state.get("done", set())),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    os.replace(tmp, _STATE_PATH)
+    tmp = _STATE_PATH.with_name(f"{_STATE_PATH.stem}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(
+                {
+                    "updated": datetime.now().isoformat(timespec="seconds"),
+                    "initialized": state.get("initialized", False),
+                    "done_uids": sorted(state.get("done", set())),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        print(f"  POP3 state tmp write failed ({exc}); skipping save.")
+        return
+
+    last_exc = None
+    for attempt in range(5):
+        try:
+            os.replace(tmp, _STATE_PATH)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.15 * (attempt + 1))
+    print(f"  POP3 state swap failed after retries ({last_exc}); progress not persisted this tick.")
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
 
 
 def _credentials() -> tuple[str, str]:

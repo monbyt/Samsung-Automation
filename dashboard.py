@@ -1787,6 +1787,12 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"RPA work queue init failed: {e}")
     start_watchdog()
+    try:
+        import chrome_watchdog
+        chrome_watchdog.start()
+        print("Chrome CDP watchdog started (toggle at /settings).")
+    except Exception as e:
+        print(f"Chrome CDP watchdog start failed: {e}")
     if config.DASHBOARD_RUNS_SCHEDULER:
         from mail.cron import start_background
         start_background()

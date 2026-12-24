@@ -204,6 +204,19 @@ def settings_page():
                     set_setting("pop3_password", pop3_pw)
                 state = "ON" if form.get("pop3_enabled") else "OFF"
                 msg = f"POP3 mail settings saved (POP3 is {state})."
+            elif section == "cdp_watchdog":
+                set_setting("cdp_watchdog_enabled", "1" if form.get("cdp_watchdog_enabled") else "0")
+                set_setting("cdp_port", (form.get("cdp_port", "") or "9333").strip())
+                set_setting("cdp_chrome_path", (form.get("cdp_chrome_path", "") or "").strip())
+                set_setting("cdp_profile_dir", (form.get("cdp_profile_dir", "") or "").strip())
+                set_setting("cdp_check_seconds", (form.get("cdp_check_seconds", "") or "15").strip())
+                try:
+                    import chrome_watchdog
+                    chrome_watchdog.start()
+                except Exception as exc:
+                    print(f"CDP watchdog start skipped: {exc}", flush=True)
+                state = "ON" if form.get("cdp_watchdog_enabled") else "OFF"
+                msg = f"CDP watchdog settings saved (watchdog is {state})."
             elif section == "digest_test":
                 from mail.oc_digest import send_digest
                 to = send_digest(force=True)
@@ -284,6 +297,14 @@ def settings_page():
     pop3_port = get_setting("pop3_port", "") or "995"
     pop3_user = get_setting("pop3_username", "")
     has_pop3_pw = bool(get_setting("pop3_password", ""))
+    cdp_enabled = (get_setting("cdp_watchdog_enabled", "") or "").strip().lower() in ("1", "true", "yes", "on")
+    cdp_port = get_setting("cdp_port", "") or "9333"
+    cdp_chrome_path = get_setting("cdp_chrome_path", "")
+    cdp_profile_dir = get_setting("cdp_profile_dir", "")
+    cdp_check_seconds = get_setting("cdp_check_seconds", "") or "15"
+    cdp_last_check = get_setting("cdp_watchdog_last_check", "") or "—"
+    cdp_last_status = get_setting("cdp_watchdog_last_status", "") or "—"
+    cdp_respawn_count = get_setting("cdp_watchdog_respawn_count", "") or "0"
 
     body = f"""
     <h1>Settings</h1>
@@ -347,6 +368,53 @@ def settings_page():
           </div>
         </div>
         <button type="submit" class="btn-run">Save POP3 settings</button>
+      </form>
+    </div>
+    <div class="panel">
+      <h2>CDP Chrome watchdog</h2>
+      <p class="muted" style="margin-bottom:14px;line-height:1.5">
+        Keeps a user-launched Chrome with <code>--remote-debugging-port</code> running.
+        Samsung session timeouts eventually close the window; the watchdog pings the port
+        every few seconds and re-launches Chrome when it's gone. You still have to sign
+        in once per respawn — the session itself can't be recovered.
+        Leave <b>Chrome path</b> blank to auto-detect. Set <b>User-data dir</b> to keep
+        a dedicated profile for this window (recommended, so it doesn't conflict with
+        your everyday Chrome).
+      </p>
+      <p class="muted" style="margin:0 0 14px">
+        Last check: <code>{cdp_last_check}</code> · Status:
+        <code>{cdp_last_status}</code> · Respawns this session:
+        <code>{cdp_respawn_count}</code>
+      </p>
+      <form method="post">
+        <input type="hidden" name="section" value="cdp_watchdog">
+        <div class="form-row">
+          <label><input type="checkbox" name="cdp_watchdog_enabled" {"checked" if cdp_enabled else ""}>
+            Keep CDP Chrome alive (re-launch when the window closes)</label>
+        </div>
+        <div class="grid-2">
+          <div class="form-row">
+            <label for="cdp_port">Debug port</label>
+            <input type="number" id="cdp_port" name="cdp_port" value="{cdp_port}" min="1" max="65535">
+          </div>
+          <div class="form-row">
+            <label for="cdp_check_seconds">Check every (seconds)</label>
+            <input type="number" id="cdp_check_seconds" name="cdp_check_seconds" value="{cdp_check_seconds}" min="5" max="600">
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="cdp_chrome_path">Chrome path <span class="muted">(blank = auto-detect)</span></label>
+          <input type="text" id="cdp_chrome_path" name="cdp_chrome_path"
+                 value="{cdp_chrome_path}"
+                 placeholder="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe">
+        </div>
+        <div class="form-row">
+          <label for="cdp_profile_dir">User-data dir <span class="muted">(blank = Chrome default profile)</span></label>
+          <input type="text" id="cdp_profile_dir" name="cdp_profile_dir"
+                 value="{cdp_profile_dir}"
+                 placeholder="C:\\Users\\you\\samsung-chrome-profile">
+        </div>
+        <button type="submit" class="btn-run">Save & start watchdog</button>
       </form>
     </div>
     <div class="panel">

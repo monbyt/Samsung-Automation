@@ -65,6 +65,14 @@ NERP_KEYS = (
     "nerp_env",
 )
 
+CDP_WATCHDOG_KEYS = (
+    "cdp_watchdog_enabled",
+    "cdp_port",
+    "cdp_chrome_path",
+    "cdp_profile_dir",
+    "cdp_check_seconds",
+)
+
 DEFAULTS = {
     "agent_mail_component_id": "knox_portal_mail-1irUi",
     "stuck_minutes": "60",
@@ -72,6 +80,8 @@ DEFAULTS = {
     "digest_enabled": "1",
     "digest_time": "18:00",
     "digest_skip_empty": "1",
+    "cdp_port": "9333",
+    "cdp_check_seconds": "15",
 }
 
 
